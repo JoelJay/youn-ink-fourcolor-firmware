@@ -4,6 +4,8 @@
 #include "boards/zectrix-s3-epaper-4.2/config.h"
 #include "board.h"
 #include "common/epaper_sync_client.h"
+#include "common/schedule_sync_client.h"
+#include <esp_heap_caps.h>
 #include "common/photo_storage.h"
 #include "display.h"
 #include "settings.h"
@@ -28,8 +30,9 @@ constexpr char kGalleryNamespace[] = "gallery";
 constexpr char kSlideshowIntervalKey[] = "slide_min";
 constexpr int kSettingsSlideshowIndex = 3;
 constexpr int kSettingsWifiIndex = 5;
-constexpr int kSettingsHttpServerIndex = 6;
-constexpr int kSettingsLanIpIndex = 7;
+constexpr int kSettingsScheduleSyncIndex = 6;
+constexpr int kSettingsHttpServerIndex = 7;
+constexpr int kSettingsLanIpIndex = 8;
 
 std::string FormatMinutesLabel(int minutes) {
     if (minutes <= 0) return "关闭";
@@ -176,7 +179,13 @@ void Application::Initialize() {
             esp_deep_sleep_start();
         });
     } else {
-        ESP_LOGI(kTag, "NAS sync not configured, running in standalone mode");
+        ESP_LOGI(kTag, "NAS sync not configured (epaper), running in standalone mode");
+    }
+
+    if (schedule_sync_init() == 0) {
+        ESP_LOGI(kTag, "Schedule sync client ready (fetch deferred until WiFi connects)");
+    } else {
+        ESP_LOGI(kTag, "Schedule sync not configured");
     }
 
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
@@ -246,6 +255,42 @@ void Application::Initialize() {
                                  wifi.StartStation();
                              }
                              UpdateStatusBarForUi();
+                         }});
+        items.push_back({"日程同步", "点击测试", nullptr,
+                         rawdraw::SettingsItemType::Action, false,
+                         [this, sr]() {
+                             auto& wifi = WifiManager::GetInstance();
+                             if (!wifi_connected_.load(std::memory_order_acquire) && !wifi.IsConnected()) {
+                                 ESP_LOGW(kTag, "Manual schedule sync requires WiFi connection");
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex, "WiFi未连接");
+                                 if (rawdraw_ui_manager_) {
+                                     rawdraw_ui_manager_->RequestActivePageRefresh();
+                                 }
+                                 return;
+                             }
+                             if (!schedule_sync_is_configured()) {
+                                 ESP_LOGW(kTag, "Manual schedule sync is not configured");
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex, "未配置NAS");
+                                 if (rawdraw_ui_manager_) {
+                                     rawdraw_ui_manager_->RequestActivePageRefresh();
+                                 }
+                                 return;
+                             }
+
+                             ESP_LOGI(kTag, "Manual schedule sync requested from settings");
+                             const int task_count = LoadScheduleForUi();
+                             if (task_count > 0) {
+                                 char result[24];
+                                 snprintf(result, sizeof(result), "成功 %d条", task_count);
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex, result);
+                                 rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
+                             } else {
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex,
+                                                task_count == 0 ? "暂无日程" : "同步失败");
+                                 if (rawdraw_ui_manager_) {
+                                     rawdraw_ui_manager_->RequestActivePageRefresh();
+                                 }
+                             }
                          }});
         items.push_back({"局域网服务", "已关闭", nullptr, rawdraw::SettingsItemType::Checkbox, false,
                          [this, sr]() {
@@ -346,6 +391,9 @@ void Application::Initialize() {
                 if (epaper_sync_is_configured() && !epaper_sync_is_running()) {
                     ESP_LOGI(kTag, "WiFi connected, starting NAS e-paper sync");
                     epaper_sync_start();
+                }
+                if (LoadScheduleForUi() > 0) {
+                    rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
                 }
                 ArmSyncSleepTimer();
                 break;
@@ -565,6 +613,37 @@ void Application::EnterManualSleep() {
     vTaskDelay(pdMS_TO_TICKS(300));
     esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
     esp_deep_sleep_start();
+}
+
+int Application::LoadScheduleForUi() {
+    if (!schedule_sync_is_configured() || !rawdraw_ui_manager_) {
+        return -1;
+    }
+
+    auto* manifest = static_cast<schedule_manifest_t*>(
+        heap_caps_calloc(1, sizeof(schedule_manifest_t), MALLOC_CAP_SPIRAM));
+    if (!manifest) {
+        ESP_LOGE(kTag, "Schedule manifest allocation failed");
+        return -1;
+    }
+
+    int task_count = -1;
+    if (schedule_sync_fetch_manifest(manifest) == 0) {
+        task_count = manifest->task_count;
+        if (task_count > 0) {
+            ESP_LOGI(kTag, "Schedule loaded: %d tasks for %s", task_count, manifest->date);
+            if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+                overview->SetManifest(*manifest);
+            } else {
+                ESP_LOGE(kTag, "Schedule overview renderer unavailable");
+                task_count = -1;
+            }
+        } else {
+            ESP_LOGI(kTag, "Schedule manifest contains no tasks");
+        }
+    }
+    free(manifest);
+    return task_count;
 }
 
 void Application::Run() {

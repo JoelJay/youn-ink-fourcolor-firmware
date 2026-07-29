@@ -16,6 +16,8 @@
 #include "dns_server.h"
 #include "sdkconfig.h"
 
+struct SsidItem;
+
 /**
  * WifiConfigurationAp - WiFi configuration access point
  * 
@@ -43,7 +45,9 @@ public:
     void StartSmartConfig();
 #endif
     bool ConnectToWifi(const std::string &ssid, const std::string &password);
+    bool ConnectToWifi(const SsidItem &item);
     void Save(const std::string &ssid, const std::string &password);
+    void Save(const SsidItem &item);
     std::vector<wifi_ap_record_t> GetAccessPoints();
     std::string GetSsid();
     std::string GetPassword() const;

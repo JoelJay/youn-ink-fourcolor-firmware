@@ -25,6 +25,7 @@
 #include <sys/select.h>
 #include <fcntl.h>
 #include "ssid_manager.h"
+#include "wifi_enterprise.h"
 #include "wifi_manager.h"
 
 #define TAG "WifiStation"
@@ -843,6 +844,9 @@ void WifiStation::HandleScanResult() {
             WifiApRecord record = {
                 .ssid = it->ssid,
                 .password = it->password,
+                .auth_type = it->auth_type,
+                .identity = it->identity,
+                .anonymous_identity = it->anonymous_identity,
                 .channel = ap_record.primary,
                 .authmode = ap_record.authmode,
                 .bssid = {0}
@@ -875,15 +879,34 @@ void WifiStation::StartConnect() {
 
     wifi_config_t wifi_config;
     bzero(&wifi_config, sizeof(wifi_config));
-    strcpy((char *)wifi_config.sta.ssid, ap_record.ssid.c_str());
-    strcpy((char *)wifi_config.sta.password, ap_record.password.c_str());
+    strlcpy((char *)wifi_config.sta.ssid, ap_record.ssid.c_str(), sizeof(wifi_config.sta.ssid));
+    if (ap_record.auth_type == WifiAuthType::Personal) {
+        strlcpy((char *)wifi_config.sta.password, ap_record.password.c_str(), sizeof(wifi_config.sta.password));
+    }
     if (remember_bssid_) {
         wifi_config.sta.channel = ap_record.channel;
         memcpy(wifi_config.sta.bssid, ap_record.bssid, 6);
         wifi_config.sta.bssid_set = true;
     }
     wifi_config.sta.listen_interval = 10;
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    SsidItem credentials = {
+        .ssid = ap_record.ssid,
+        .password = ap_record.password,
+        .auth_type = ap_record.auth_type,
+        .identity = ap_record.identity,
+        .anonymous_identity = ap_record.anonymous_identity,
+    };
+    esp_err_t config_result = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    if (config_result != ESP_OK || !ConfigureWifiAuthentication(credentials)) {
+        ESP_LOGE(TAG, "Failed to configure authentication for SSID %s", ap_record.ssid.c_str());
+        if (!connect_queue_.empty()) {
+            StartConnect();
+        } else {
+            esp_timer_start_once(timer_handle_, scan_current_interval_microseconds_);
+            UpdateScanInterval();
+        }
+        return;
+    }
 
     reconnect_count_ = 0;
     ESP_ERROR_CHECK(esp_wifi_connect());
@@ -1033,8 +1056,10 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
 
                     wifi_config_t wifi_config;
                     bzero(&wifi_config, sizeof(wifi_config));
-                    strcpy((char *)wifi_config.sta.ssid, it->ssid.c_str());
-                    strcpy((char *)wifi_config.sta.password, it->password.c_str());
+                    strlcpy((char *)wifi_config.sta.ssid, it->ssid.c_str(), sizeof(wifi_config.sta.ssid));
+                    if (!it->IsEnterprise()) {
+                        strlcpy((char *)wifi_config.sta.password, it->password.c_str(), sizeof(wifi_config.sta.password));
+                    }
                     wifi_config.sta.channel = fast_channel;
                     memcpy(wifi_config.sta.bssid, fast_bssid, 6);
                     wifi_config.sta.bssid_set = true;
@@ -1047,13 +1072,22 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
                         esp_timer_stop(this_->fast_timer_handle_);
                         esp_timer_start_once(this_->fast_timer_handle_, kFastConnectTimeoutMs * 1000ULL);
                     }
-                    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-                    this_->reconnect_count_ = 0;
-                    ESP_ERROR_CHECK(esp_wifi_connect());
-                    return;
+                    esp_err_t config_result = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+                    if (config_result == ESP_OK && ConfigureWifiAuthentication(*it)) {
+                        this_->reconnect_count_ = 0;
+                        ESP_ERROR_CHECK(esp_wifi_connect());
+                        return;
+                    }
+                    this_->StopFastConnectTimer();
+                    this_->fast_attempt_ = false;
+                    ESP_LOGW(FAST_RC_TAG,
+                             "stage=wifi event=fast_direct_connect_skip path=fast t_ms=%lld reason=auth_config_failed",
+                             static_cast<long long>(t_ms));
+                } else {
+                    ESP_LOGI(FAST_RC_TAG,
+                             "stage=wifi event=fast_direct_connect_skip path=fast t_ms=%lld reason=ssid_not_found",
+                             static_cast<long long>(t_ms));
                 }
-                ESP_LOGI(FAST_RC_TAG, "stage=wifi event=fast_direct_connect_skip path=fast t_ms=%lld reason=ssid_not_found",
-                         static_cast<long long>(t_ms));
             } else {
                 ESP_LOGI(FAST_RC_TAG, "stage=wifi event=fast_direct_connect_skip path=fast t_ms=%lld reason=cache_miss",
                          static_cast<long long>(t_ms));

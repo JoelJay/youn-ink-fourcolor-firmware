@@ -17,6 +17,7 @@
 #include <esp_smartconfig.h>
 #endif
 #include "ssid_manager.h"
+#include "wifi_enterprise.h"
 #include "sdkconfig.h"
 
 #define TAG "WifiConfigurationAp"
@@ -353,9 +354,12 @@ void WifiConfigurationAp::StartWebServer()
             for (int i = 0; i < this_->ap_records_.size(); i++) {
                 ESP_LOGI(TAG, "SSID: %s, RSSI: %d, Authmode: %d",
                     (char *)this_->ap_records_[i].ssid, this_->ap_records_[i].rssi, this_->ap_records_[i].authmode);
-                char buf[128];
-                snprintf(buf, sizeof(buf), "{\"ssid\":\"%s\",\"rssi\":%d,\"authmode\":%d}",
-                    (char *)this_->ap_records_[i].ssid, this_->ap_records_[i].rssi, this_->ap_records_[i].authmode);
+                char buf[160];
+                bool enterprise = this_->ap_records_[i].authmode == WIFI_AUTH_WPA2_ENTERPRISE;
+                snprintf(buf, sizeof(buf),
+                    "{\"ssid\":\"%s\",\"rssi\":%d,\"authmode\":%d,\"enterprise\":%s}",
+                    (char *)this_->ap_records_[i].ssid, this_->ap_records_[i].rssi,
+                    this_->ap_records_[i].authmode, enterprise ? "true" : "false");
                 httpd_resp_sendstr_chunk(req, buf);
                 if (i < this_->ap_records_.size() - 1) {
                     httpd_resp_sendstr_chunk(req, ",");
@@ -409,6 +413,9 @@ void WifiConfigurationAp::StartWebServer()
 
             cJSON *ssid_item = cJSON_GetObjectItemCaseSensitive(json, "ssid");
             cJSON *password_item = cJSON_GetObjectItemCaseSensitive(json, "password");
+            cJSON *auth_type_item = cJSON_GetObjectItemCaseSensitive(json, "auth_type");
+            cJSON *identity_item = cJSON_GetObjectItemCaseSensitive(json, "identity");
+            cJSON *anonymous_identity_item = cJSON_GetObjectItemCaseSensitive(json, "anonymous_identity");
 
             if (!cJSON_IsString(ssid_item) || (ssid_item->valuestring == NULL) || (strlen(ssid_item->valuestring) >= 33)) {
                 cJSON_Delete(json);
@@ -416,21 +423,54 @@ void WifiConfigurationAp::StartWebServer()
                 return ESP_OK;
             }
 
-            std::string ssid_str = ssid_item->valuestring;
-            std::string password_str = "";
-            if (cJSON_IsString(password_item) && (password_item->valuestring != NULL) && (strlen(password_item->valuestring) < 65)) {
-                password_str = password_item->valuestring;
+            SsidItem credentials;
+            credentials.ssid = ssid_item->valuestring;
+            if (cJSON_IsString(auth_type_item) && auth_type_item->valuestring != nullptr &&
+                strcmp(auth_type_item->valuestring, "enterprise_peap_mschapv2") == 0) {
+                credentials.auth_type = WifiAuthType::EnterprisePeapMschapv2;
+            }
+
+            const size_t password_length = cJSON_IsString(password_item) && password_item->valuestring != nullptr
+                ? strlen(password_item->valuestring)
+                : 0;
+            const size_t password_limit = credentials.IsEnterprise() ? 128 : 65;
+            if (password_length >= password_limit) {
+                cJSON_Delete(json);
+                httpd_resp_send(req, "{\"success\":false,\"error\":\"Password is too long\"}", HTTPD_RESP_USE_STRLEN);
+                return ESP_OK;
+            }
+            if (password_length > 0) {
+                credentials.password = password_item->valuestring;
+            }
+
+            if (credentials.IsEnterprise()) {
+                if (!cJSON_IsString(identity_item) || identity_item->valuestring == nullptr ||
+                    strlen(identity_item->valuestring) == 0 || strlen(identity_item->valuestring) >= 128 ||
+                    credentials.password.empty()) {
+                    cJSON_Delete(json);
+                    httpd_resp_send(req, "{\"success\":false,\"error\":\"Enterprise identity and password are required\"}", HTTPD_RESP_USE_STRLEN);
+                    return ESP_OK;
+                }
+                credentials.identity = identity_item->valuestring;
+                if (cJSON_IsString(anonymous_identity_item) && anonymous_identity_item->valuestring != nullptr) {
+                    if (strlen(anonymous_identity_item->valuestring) >= 128) {
+                        cJSON_Delete(json);
+                        httpd_resp_send(req, "{\"success\":false,\"error\":\"Anonymous identity is too long\"}", HTTPD_RESP_USE_STRLEN);
+                        return ESP_OK;
+                    }
+                    credentials.anonymous_identity = anonymous_identity_item->valuestring;
+                }
             }
 
             // 获取当前对象
             auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
-            if (!this_->ConnectToWifi(ssid_str, password_str)) {
+            if (!this_->ConnectToWifi(credentials)) {
                 cJSON_Delete(json);
                 httpd_resp_send(req, "{\"success\":false,\"error\":\"Failed to connect to the Access Point\"}", HTTPD_RESP_USE_STRLEN);
                 return ESP_OK;
             }
 
-            this_->Save(ssid_str, password_str);
+            this_->Save(credentials);
             cJSON_Delete(json);
             // 设置成功响应
             httpd_resp_set_type(req, "application/json");
@@ -690,18 +730,26 @@ void WifiConfigurationAp::StartWebServer()
 
 bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::string &password)
 {
-    if (ssid.empty()) {
+    return ConnectToWifi({ssid, password});
+}
+
+bool WifiConfigurationAp::ConnectToWifi(const SsidItem &item)
+{
+    if (item.ssid.empty()) {
         ESP_LOGE(TAG, "SSID cannot be empty");
         return false;
     }
     
-    if (ssid.length() > 32) {  // WiFi SSID 最大长度
+    if (item.ssid.length() > 32) {  // WiFi SSID 最大长度
         ESP_LOGE(TAG, "SSID too long");
         return false;
     }
 
-    if (password.length() > 64) {
-        ESP_LOGE(TAG, "Password too long");
+    if ((!item.IsEnterprise() && item.password.length() > 64) ||
+        (item.IsEnterprise() && (item.identity.empty() || item.identity.length() >= 128 ||
+                                 item.password.empty() || item.password.length() >= 128 ||
+                                 item.anonymous_identity.length() >= 128))) {
+        ESP_LOGE(TAG, "Invalid WiFi credentials");
         return false;
     }
     
@@ -711,19 +759,32 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
 
     wifi_config_t wifi_config;
     bzero(&wifi_config, sizeof(wifi_config));
-    strlcpy((char *)wifi_config.sta.ssid, ssid.c_str(), 32);
-    strlcpy((char *)wifi_config.sta.password, password.c_str(), 64);
+    strlcpy((char *)wifi_config.sta.ssid, item.ssid.c_str(), sizeof(wifi_config.sta.ssid));
+    if (!item.IsEnterprise()) {
+        strlcpy((char *)wifi_config.sta.password, item.password.c_str(), sizeof(wifi_config.sta.password));
+    }
     wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     wifi_config.sta.failure_retry_cnt = 1;
     
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    esp_err_t config_result = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    if (config_result != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to set WiFi station config: %s", esp_err_to_name(config_result));
+        is_connecting_ = false;
+        return false;
+    }
+    if (!ConfigureWifiAuthentication(item)) {
+        ESP_LOGE(TAG, "Failed to configure WiFi authentication");
+        is_connecting_ = false;
+        return false;
+    }
     auto ret = esp_wifi_connect();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to connect to WiFi: %d", ret);
         is_connecting_ = false;
         return false;
     }
-    ESP_LOGI(TAG, "Connecting to WiFi %s", ssid.c_str());
+    ESP_LOGI(TAG, "Connecting to WiFi %s (%s)", item.ssid.c_str(),
+             item.IsEnterprise() ? "PEAP/MSCHAPV2" : "personal/open");
 
     // Wait for the connection to complete for 10 or 25 seconds
     EventBits_t bits = xEventGroupWaitBits(
@@ -731,28 +792,33 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
         WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
         pdTRUE,
         pdFALSE,
-#ifdef CONFIG_SOC_WIFI_SUPPORT_5G
+#if defined(CONFIG_SOC_WIFI_SUPPORT_5G)
         pdMS_TO_TICKS(25000)
 #else
-        pdMS_TO_TICKS(10000)
+        pdMS_TO_TICKS(item.IsEnterprise() ? 25000 : 10000)
 #endif
     );
     is_connecting_ = false;
 
     if (bits & WIFI_CONNECTED_BIT) {
-        ESP_LOGI(TAG, "Connected to WiFi %s", ssid.c_str());
+        ESP_LOGI(TAG, "Connected to WiFi %s", item.ssid.c_str());
         esp_wifi_disconnect();
         return true;
     } else {
-        ESP_LOGE(TAG, "Failed to connect to WiFi %s", ssid.c_str());
+        ESP_LOGE(TAG, "Failed to connect to WiFi %s", item.ssid.c_str());
         return false;
     }
 }
 
 void WifiConfigurationAp::Save(const std::string &ssid, const std::string &password)
 {
-    ESP_LOGI(TAG, "Save SSID %s %d", ssid.c_str(), ssid.length());
-    SsidManager::GetInstance().AddSsid(ssid, password);
+    Save({ssid, password});
+}
+
+void WifiConfigurationAp::Save(const SsidItem &item)
+{
+    ESP_LOGI(TAG, "Save SSID %s", item.ssid.c_str());
+    SsidManager::GetInstance().AddSsid(item);
 }
 
 void WifiConfigurationAp::OnExitRequested(std::function<void()> callback)

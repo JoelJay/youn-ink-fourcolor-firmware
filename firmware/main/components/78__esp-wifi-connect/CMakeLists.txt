@@ -4,6 +4,7 @@ idf_component_register(
         "wifi_configuration_ap.cc"
         "wifi_station.cc"
         "ssid_manager.cc"
+        "wifi_enterprise.cc"
         "dns_server.cc"
     INCLUDE_DIRS
         "include"
@@ -14,6 +15,7 @@ idf_component_register(
     	"esp_timer"
         "esp_http_server"
         "esp_wifi"
+        "wpa_supplicant"
         "nvs_flash"
         "cjson"
 )

@@ -60,6 +60,7 @@ private:
     void ArmSyncSleepTimer();
     void EnterScheduledSleep();
     void EnterManualSleep();
+    int LoadScheduleForUi();
     void NoteButtonActivity();
     void EnterWifiConfigMode();
 };

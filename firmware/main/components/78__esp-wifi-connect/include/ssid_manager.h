@@ -3,10 +3,23 @@
 
 #include <string>
 #include <vector>
+#include <cstdint>
+
+enum class WifiAuthType : uint8_t {
+    Personal = 0,
+    EnterprisePeapMschapv2 = 1,
+};
 
 struct SsidItem {
     std::string ssid;
     std::string password;
+    WifiAuthType auth_type = WifiAuthType::Personal;
+    std::string identity;
+    std::string anonymous_identity;
+
+    bool IsEnterprise() const {
+        return auth_type == WifiAuthType::EnterprisePeapMschapv2;
+    }
 };
 
 class SsidManager {
@@ -17,6 +30,7 @@ public:
     }
 
     void AddSsid(const std::string& ssid, const std::string& password);
+    void AddSsid(const SsidItem& item);
     void RemoveSsid(int index);
     void SetDefaultSsid(int index);
     void Clear();

@@ -240,25 +240,37 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
         sample_interval_ms = kFourColorSampleIntervalMs;
     }
 
-    ESP_LOGI(TAG, "EPD init");
-    EPD_Init();
-
-    // buffer init
-    EPD_Clear();
-    memcpy(prev_buffer, buffer, lcd_spi_data.buffer_len);
+    // A four-color refresh takes tens of seconds. Do not blank the physical
+    // panel here and then refresh it again when RawDraw produces its first
+    // frame. Preserve the retained e-paper image until that frame is ready.
+    bool render_boot_frame = !IsFourColorPanel();
 #if CONFIG_ZECTRIX_EPD_4COLOR_BOOT_TEST_PATTERN
-    if (IsFourColorPanel()) {
-        EPD_DisplayFourColorTestPattern();
-    } else {
-        EPD_Display();
-    }
-#else
-    EPD_Display();
+    render_boot_frame = true;
 #endif
-    prev_buffer_synced = true;
-    if (IsFourColorPanel()) {
-        last_sample_tick = xTaskGetTickCount();
+
+    if (render_boot_frame) {
+        ESP_LOGI(TAG, "EPD init with boot frame");
+        EPD_Init();
+        EPD_Clear();
+        memcpy(prev_buffer, buffer, lcd_spi_data.buffer_len);
+#if CONFIG_ZECTRIX_EPD_4COLOR_BOOT_TEST_PATTERN
+        if (IsFourColorPanel()) {
+            EPD_DisplayFourColorTestPattern();
+        } else {
+            EPD_Display();
+        }
+#else
+        EPD_Display();
+#endif
+        prev_buffer_synced = true;
+        if (IsFourColorPanel()) {
+            last_sample_tick = xTaskGetTickCount();
+        }
+    } else {
+        ESP_LOGI(TAG, "Deferring four-color EPD init until first RawDraw frame");
+        prev_buffer_synced = false;
     }
+
     // start async refresh
     dirty_mutex = xSemaphoreCreateMutex();
     assert(dirty_mutex);

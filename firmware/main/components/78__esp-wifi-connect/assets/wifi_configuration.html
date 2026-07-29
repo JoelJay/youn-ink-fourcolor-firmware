@@ -41,6 +41,20 @@
             background-color: #ccc;
             cursor: not-allowed;
         }
+        .wifi-select {
+            width: 100%;
+            padding: 5px;
+            box-sizing: border-box;
+            border: 1px solid #ccc;
+            border-radius: 3px;
+            background-color: #fff;
+        }
+        .wifi-hint {
+            margin-top: -8px;
+            color: #666;
+            font-size: 12px;
+            line-height: 1.4;
+        }
         #remember_bssid, #sleep_mode {
             width: auto;
         }
@@ -251,8 +265,26 @@
                     <input type="text" id="ssid" name="ssid" required readonly>
                 </p>
                 <p>
+                    <label for="auth_type">认证方式 / Authentication:</label>
+                    <select id="auth_type" name="auth_type" class="wifi-select">
+                        <option value="personal">普通 Wi-Fi（开放或 WPA/WPA2）</option>
+                        <option value="enterprise_peap_mschapv2">企业 Wi-Fi（PEAP + MSCHAPV2）</option>
+                    </select>
+                </p>
+                <div id="enterprise_fields" hidden>
+                    <p>
+                        <label for="identity">身份（邮箱登录名）/ Identity:</label>
+                        <input type="text" id="identity" name="identity" maxlength="127" autocomplete="username">
+                    </p>
+                    <p>
+                        <label for="anonymous_identity">匿名身份（可留空）/ Anonymous identity:</label>
+                        <input type="text" id="anonymous_identity" name="anonymous_identity" maxlength="127">
+                    </p>
+                    <p class="wifi-hint">EAP: PEAP；阶段 2: MSCHAPV2；CA 证书: 不验证。</p>
+                </div>
+                <p>
                     <label for="password" data-lang="password">Password:</label>
-                    <input type="password" id="password" name="password">
+                    <input type="password" id="password" name="password" maxlength="64" autocomplete="current-password">
                 </p>
                 <p style="text-align: center;">
                     <input type="submit" value="Connect" id="button" data-lang-value="connect">
@@ -324,7 +356,21 @@
         const button = document.getElementById('button');
         const error = document.getElementById('error');
         const ssid = document.getElementById('ssid');
+        const authType = document.getElementById('auth_type');
+        const passwordInput = document.getElementById('password');
+        const identityInput = document.getElementById('identity');
+        let selectedApSecured = false;
         let support5G = false; // Store 5G support status
+
+        function toggleEnterpriseFields() {
+            const enterprise = authType.value === 'enterprise_peap_mschapv2';
+            document.getElementById('enterprise_fields').hidden = !enterprise;
+            identityInput.required = enterprise;
+            passwordInput.required = enterprise || selectedApSecured;
+            passwordInput.maxLength = enterprise ? 127 : 64;
+        }
+
+        authType.addEventListener('change', toggleEnterpriseFields);
 
         // ========== Translation Data ==========
         const translations = {
@@ -1262,6 +1308,11 @@
                         
                         link.addEventListener('click', () => {
                             ssid.value = ap.ssid;
+                            selectedApSecured = ap.authmode !== 0;
+                            authType.value = ap.enterprise
+                                ? 'enterprise_peap_mschapv2'
+                                : 'personal';
+                            toggleEnterpriseFields();
                         });
                         
                         apList.appendChild(link);
@@ -1293,7 +1344,10 @@
 
             const payload = {
                 ssid: ssid.value,
-                password: document.getElementById('password').value
+                password: passwordInput.value,
+                auth_type: authType.value,
+                identity: identityInput.value,
+                anonymous_identity: document.getElementById('anonymous_identity').value
             };
 
             try {
@@ -1447,6 +1501,7 @@
             
             document.getElementById('language').value = savedLang;
             changeLanguage();
+            toggleEnterpriseFields();
             loadSavedList();
             loadAPList();
             loadAdvancedConfig();

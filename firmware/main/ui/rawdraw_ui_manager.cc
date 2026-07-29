@@ -16,6 +16,7 @@
 #include "components/78__xiaozhi-fonts/include/fa_settings.h"  // for icon macros
 #include "lvgl.h"
 #include "settings.h"
+#include "common/schedule_sync_client.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -79,12 +80,6 @@ int64_t MsUntilNextMinuteBoundary() {
     localtime_r(&now, &tm_buf);
     const int seconds_to_next = 60 - tm_buf.tm_sec;
     return static_cast<int64_t>(std::max(1, seconds_to_next)) * 1000;
-}
-
-bool IsNavigationClick(const rawdraw::ButtonEvent& event) {
-    return event.type == rawdraw::ButtonEvent::kUpClick ||
-           event.type == rawdraw::ButtonEvent::kDownClick ||
-           event.type == rawdraw::ButtonEvent::kBootClick;
 }
 
 void DrawBatteryIcon(uint8_t* fb, int width, int x, int y, int level, bool vertical) {
@@ -213,6 +208,9 @@ const char* RawDrawUiManager::GetPageTitle(RawDrawPageId page) {
         case RawDrawPageId::FontDebug:  return "对齐测试";
         case RawDrawPageId::FontMetrics: return "字体指标";
         case RawDrawPageId::APTransfer: return "传图模式";
+        case RawDrawPageId::ScheduleOverview: return "今日计划";
+        case RawDrawPageId::ScheduleDetail: return "当前任务";
+        case RawDrawPageId::ScheduleSummary: return "晚间总结";
         default:               return "未知";
     }
 }
@@ -250,6 +248,8 @@ RawDrawUiManager::RawDrawUiManager()
     font_metrics_renderer_ = std::make_unique<rawdraw::FontMetricsRenderer>();
     ap_transfer_renderer_ = std::make_unique<rawdraw::ApTransferRenderer>();
     ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
+    // Schedule renderers are lazy-initialized via EnsureScheduleRenderers()
+    // to avoid PSRAM allocation before WiFi driver starts (prevents Cache/MMU faults).
     ap_transfer_server_->SetStateCallback(
         [this](rawdraw::ApTransferServer::ServerState state, const std::string& message) {
             if (!ap_transfer_renderer_) return;
@@ -363,11 +363,6 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb) {
     width_ = lcd_->GetFBWidth();
     height_ = lcd_->GetFBHeight();
     refresh_cb_ = refresh_cb;
-    lcd_->SetOnRefreshIdle([this]() {
-        input_refresh_locked_.store(false, std::memory_order_release);
-        ESP_LOGI(kTag, "Display refresh idle; input unlocked");
-    });
-
     {
         Settings settings("display", false);
         const std::string key = settings.GetString(kRawDrawThemeNvsKey, "industrial");
@@ -463,11 +458,25 @@ rawdraw::ThemeId RawDrawUiManager::GetRawDrawTheme() const {
     return rawdraw::ThemeManager::Get().CurrentId();
 }
 
+void RawDrawUiManager::EnsureScheduleRenderers() {
+    if (!schedule_overview_renderer_) {
+        ESP_LOGI(kTag, "Lazy-init schedule renderers");
+        schedule_overview_renderer_ = std::make_unique<rawdraw::ScheduleOverviewRenderer>();
+        schedule_detail_renderer_ = std::make_unique<rawdraw::ScheduleDetailRenderer>();
+        schedule_summary_renderer_ = std::make_unique<rawdraw::ScheduleSummaryRenderer>();
+    }
+}
+
 // ============================================================
 // Page switching
 // ============================================================
 
 void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
+    if (page == RawDrawPageId::ScheduleOverview ||
+        page == RawDrawPageId::ScheduleDetail ||
+        page == RawDrawPageId::ScheduleSummary) {
+        EnsureScheduleRenderers();
+    }
     if (page == current_page_) {
         return;  // No change
     }
@@ -554,6 +563,9 @@ rawdraw::PageRenderer* RawDrawUiManager::GetRendererForPage(RawDrawPageId page) 
         case RawDrawPageId::FontDebug:  return font_debug_renderer_.get();
         case RawDrawPageId::FontMetrics: return font_metrics_renderer_.get();
         case RawDrawPageId::APTransfer: return ap_transfer_renderer_.get();
+        case RawDrawPageId::ScheduleOverview: return schedule_overview_renderer_.get();
+        case RawDrawPageId::ScheduleDetail: return schedule_detail_renderer_.get();
+        case RawDrawPageId::ScheduleSummary: return schedule_summary_renderer_.get();
         default:               return nullptr;
     }
 }
@@ -708,12 +720,6 @@ void RawDrawUiManager::StopLanHttpServer() {
 // ============================================================
 
 bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
-    const bool navigation_click = IsNavigationClick(event);
-    if (navigation_click && input_refresh_locked_.load(std::memory_order_acquire)) {
-        ESP_LOGI(kTag, "Navigation click ignored until current refresh completes: type=%d", event.type);
-        return true;
-    }
-
     if (event.type == rawdraw::ButtonEvent::kBootLongPress) {
         // AP transfer owns BOOT-long globally while the server is running, even
         // if a background display update temporarily moved the visible page.
@@ -820,6 +826,57 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return true;
     }
 
+    // Schedule page navigation
+    if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootClick) {
+        if (schedule_overview_renderer_ && schedule_detail_renderer_) {
+            const auto& manifest = schedule_overview_renderer_->GetManifest();
+            int cur = manifest.current_task_index;
+            if (cur >= 0 && cur < manifest.task_count) {
+                schedule_detail_renderer_->SetTask(manifest.tasks[cur]);
+                SwitchPage(RawDrawPageId::ScheduleDetail);
+                return true;
+            }
+        }
+    }
+    if (current_page_ == RawDrawPageId::ScheduleDetail && event.type == rawdraw::ButtonEvent::kBootClick) {
+        if (schedule_detail_renderer_ && schedule_overview_renderer_) {
+            const auto& task = schedule_detail_renderer_->GetTask();
+            schedule_sync_mark_done(task.id);
+
+            schedule_manifest_t updated = {};
+            if (schedule_sync_fetch_manifest(&updated) == 0) {
+                schedule_overview_renderer_->SetManifest(updated);
+                bool all_done = true;
+                for (int i = 0; i < updated.task_count; i++) {
+                    if (strcmp(updated.tasks[i].status, "done") != 0 &&
+                        strcmp(updated.tasks[i].status, "skipped") != 0) {
+                        all_done = false;
+                        break;
+                    }
+                }
+                if (all_done && schedule_summary_renderer_) {
+                    schedule_summary_renderer_->SetManifest(updated);
+                    SwitchPage(RawDrawPageId::ScheduleSummary);
+                    return true;
+                }
+            }
+            SwitchPage(RawDrawPageId::ScheduleOverview);
+            return true;
+        }
+    }
+    if (current_page_ == RawDrawPageId::ScheduleDetail && event.type == rawdraw::ButtonEvent::kBootLongPress) {
+        SwitchPage(RawDrawPageId::ScheduleOverview);
+        return true;
+    }
+    if (current_page_ == RawDrawPageId::ScheduleSummary && event.type == rawdraw::ButtonEvent::kBootClick) {
+        SwitchPage(RawDrawPageId::ScheduleOverview);
+        return true;
+    }
+    if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootLongPress) {
+        SwitchPage(RawDrawPageId::Gallery);
+        return true;
+    }
+
     auto* renderer = GetActiveRenderer();
     if (!renderer) {
         return false;
@@ -829,9 +886,6 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     bool handled = renderer->HandleInput(event);
 
     if (handled) {
-        if (navigation_click) {
-            input_refresh_locked_.store(true, std::memory_order_release);
-        }
         // Re-render the framebuffer with updated state
         auto* fb = lcd_ ? lcd_->GetFramebuffer() : nullptr;
         if (fb) {

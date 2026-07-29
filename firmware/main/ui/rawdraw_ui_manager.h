@@ -31,6 +31,9 @@
 #include "ui/renderers/rawdraw/calendar_renderer.h"
 #include "ui/renderers/rawdraw/ap_transfer_renderer.h"
 #include "ui/renderers/rawdraw/ap_transfer_server.h"
+#include "ui/renderers/rawdraw/schedule_overview_renderer.h"
+#include "ui/renderers/rawdraw/schedule_detail_renderer.h"
+#include "ui/renderers/rawdraw/schedule_summary_renderer.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/theme.h"
 #include "rawdraw/style.h"
@@ -76,6 +79,9 @@ enum class RawDrawPageId {
     FontDebug = 15,
     FontMetrics = 16,
     APTransfer = 17,
+    ScheduleOverview = 18,
+    ScheduleDetail = 19,
+    ScheduleSummary = 20,
     Count,
 };
 
@@ -339,6 +345,10 @@ public:
     rawdraw::FontDebugRenderer* GetFontDebugRenderer() { return font_debug_renderer_.get(); }
     rawdraw::FontMetricsRenderer* GetFontMetricsRenderer() { return font_metrics_renderer_.get(); }
     rawdraw::ApTransferRenderer* GetApTransferRenderer() { return ap_transfer_renderer_.get(); }
+    rawdraw::ScheduleOverviewRenderer* GetScheduleOverviewRenderer() { EnsureScheduleRenderers(); return schedule_overview_renderer_.get(); }
+    rawdraw::ScheduleDetailRenderer* GetScheduleDetailRenderer() { EnsureScheduleRenderers(); return schedule_detail_renderer_.get(); }
+    rawdraw::ScheduleSummaryRenderer* GetScheduleSummaryRenderer() { EnsureScheduleRenderers(); return schedule_summary_renderer_.get(); }
+    void EnsureScheduleRenderers();
 
     // ============================================================
     // Display dimensions
@@ -451,6 +461,9 @@ private:
     std::unique_ptr<rawdraw::FontMetricsRenderer> font_metrics_renderer_;
     std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;
     std::unique_ptr<rawdraw::ApTransferServer> ap_transfer_server_;
+    std::unique_ptr<rawdraw::ScheduleOverviewRenderer> schedule_overview_renderer_;
+    std::unique_ptr<rawdraw::ScheduleDetailRenderer> schedule_detail_renderer_;
+    std::unique_ptr<rawdraw::ScheduleSummaryRenderer> schedule_summary_renderer_;
 
     // Refresh callback (provided by CustomLcdDisplay)
     RefreshCallback refresh_cb_;
@@ -468,7 +481,6 @@ private:
     std::atomic<bool> transient_refresh_pending_{false};
     std::atomic<bool> active_page_refresh_pending_{false};
     std::atomic<bool> gallery_slideshow_pending_{false};
-    std::atomic<bool> input_refresh_locked_{false};
     int last_clock_minute_key_ = -1;
     int gallery_slideshow_interval_minutes_ = 0;
 
