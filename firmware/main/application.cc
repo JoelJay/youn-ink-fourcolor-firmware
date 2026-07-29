@@ -3,6 +3,7 @@
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 #include "boards/zectrix-s3-epaper-4.2/config.h"
 #include "board.h"
+#include "common/epaper_sync_client.h"
 #include "common/photo_storage.h"
 #include "display.h"
 #include "settings.h"
@@ -143,6 +144,39 @@ void Application::Initialize() {
         ESP_LOGI(kTag, "Photo storage ready (%d photos)", photo_get_count());
     } else {
         ESP_LOGW(kTag, "Photo storage init failed");
+    }
+
+    if (epaper_sync_init() == 0) {
+        ESP_LOGI(kTag, "NAS e-paper sync client ready");
+        epaper_sync_set_frame_callback([](const char* photo_id) {
+            ESP_LOGI(kTag, "NAS frame ready: %s", photo_id);
+            auto& app = Application::GetInstance();
+            if (auto* mgr = app.GetRawDrawUiManager()) {
+                mgr->SwitchPage(ui::RawDrawPageId::Gallery);
+                mgr->ShowPhotoById(photo_id);
+            }
+        });
+        epaper_sync_set_done_callback([](int next_sync_seconds) {
+            ESP_LOGI(kTag, "NAS sync done, sleep in %d seconds", next_sync_seconds);
+            auto& app = Application::GetInstance();
+            if (auto* mgr = app.GetRawDrawUiManager()) {
+                if (mgr->IsLanHttpServerRunning() || mgr->GetGallerySlideshowIntervalMinutes() > 0) {
+                    ESP_LOGI(kTag, "Skipping auto-sleep: LAN server or slideshow active");
+                    return;
+                }
+            }
+            esp_wifi_disconnect();
+            esp_wifi_stop();
+            if (next_sync_seconds > 0) {
+                uint64_t sleep_us = (uint64_t)next_sync_seconds * 1000000ULL;
+                esp_sleep_enable_timer_wakeup(sleep_us);
+            }
+            esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
+            ESP_LOGI(kTag, "Entering deep sleep (timer=%ds, BOOT button wakes)", next_sync_seconds);
+            esp_deep_sleep_start();
+        });
+    } else {
+        ESP_LOGI(kTag, "NAS sync not configured, running in standalone mode");
     }
 
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
@@ -309,6 +343,10 @@ void Application::Initialize() {
                     rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
                 }
                 UpdateStatusBarForUi();
+                if (epaper_sync_is_configured() && !epaper_sync_is_running()) {
+                    ESP_LOGI(kTag, "WiFi connected, starting NAS e-paper sync");
+                    epaper_sync_start();
+                }
                 ArmSyncSleepTimer();
                 break;
             case NetworkEvent::Disconnected:
