@@ -15,10 +15,6 @@ constexpr int kCardW = 292;
 constexpr int kCardH = 201;
 constexpr int kIllusX = 115;
 constexpr int kIllusY = 39;
-constexpr int kButtonX = 62;
-constexpr int kButtonY = 241;
-constexpr int kButtonW = 276;
-constexpr int kButtonH = 33;
 
 void DrawCenteredText(uint8_t* fb, int w, int h, int x, int y, int box_w, int box_h,
                       const char* text, const lv_font_t* font, Color color) {
@@ -42,14 +38,12 @@ void ScheduleDetailRenderer::Init(int width, int height) {
     width_ = width;
     height_ = height;
     illus_loaded_ = false;
-    button_pressed_ = false;
     needs_full_refresh_ = true;
 }
 
 void ScheduleDetailRenderer::SetTask(const schedule_task_t& task) {
     task_ = task;
     illus_loaded_ = false;
-    button_pressed_ = false;
     needs_full_refresh_ = true;
 }
 
@@ -60,7 +54,6 @@ void ScheduleDetailRenderer::Render(uint8_t* fb, int width, int height) {
     DrawHeader(fb, width, height);
     DrawIllustration(fb, width, height);
     DrawTaskInfo(fb, width, height);
-    DrawCompleteButton(fb, width, height);
     needs_full_refresh_ = false;
 }
 
@@ -95,24 +88,7 @@ void ScheduleDetailRenderer::DrawTaskInfo(uint8_t* fb, int w, int h) {
     }
 }
 
-void ScheduleDetailRenderer::DrawCompleteButton(uint8_t* fb, int w, int h) {
-    const Color bg = button_pressed_ ? BLACK : RED;
-    DrawRoundRect(fb, w, h, {kButtonX, kButtonY, kButtonW, kButtonH}, 10, bg, bg, 0);
-    DrawCenteredText(fb, w, h, kButtonX, kButtonY, kButtonW, kButtonH,
-                     "完成了", &SourceHanSansSC_Medium_slim, WHITE);
-}
-
 bool ScheduleDetailRenderer::HandleInput(const ButtonEvent& event) {
-    if (event.type == ButtonEvent::kBootClick) {
-        button_pressed_ = true;
-        needs_full_refresh_ = true;
-        if (done_cb_) done_cb_(task_.id);
-        return true;
-    }
-    if (event.type == ButtonEvent::kBootLongPress) {
-        needs_full_refresh_ = true;
-        return true;
-    }
     return false;
 }
 

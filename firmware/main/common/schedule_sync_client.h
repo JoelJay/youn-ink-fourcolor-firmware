@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-#define SCHEDULE_MAX_TASKS      12
-#define SCHEDULE_MAX_NAME_LEN   32
+#define SCHEDULE_MAX_TASKS      32
+#define SCHEDULE_MAX_NAME_LEN   48
 #define SCHEDULE_MAX_TAGS_LEN   64
 #define SCHEDULE_MAX_ILLUS_ID   48
 #define SCHEDULE_ILLUS_SMALL_W  80
@@ -77,6 +77,12 @@ int schedule_sync_fetch_illustration(const char* illus_id, int width, int height
  * @return 0 on success, -1 on error.
  */
 int schedule_sync_mark_done(int task_id);
+
+/**
+ * Advance to the next task on the NAS (truncates current task's end time).
+ * @return 0 on success, -1 on error.
+ */
+int schedule_sync_advance(void);
 
 #ifdef __cplusplus
 }

@@ -18,7 +18,7 @@ static const char* TAG = "sched_sync";
 static const char* NVS_NAMESPACE = "epaper";
 static const int HTTP_TIMEOUT_MS = 10000;
 static const int HTTP_ILLUS_TIMEOUT_MS = 15000;
-static const size_t HTTP_BUF_SIZE = 8192;
+static const size_t HTTP_BUF_SIZE = 16384;
 
 static char s_nas_url[128] = {0};
 static char s_device_uid[32] = {0};
@@ -222,6 +222,11 @@ int schedule_sync_fetch_manifest(schedule_manifest_t* out) {
     }
 
     cJSON_Delete(root);
+
+    if (out->current_task_index >= out->task_count) {
+        out->current_task_index = out->task_count;
+    }
+
     ESP_LOGI(TAG, "Manifest: %s %s, %d tasks, current=%d",
              out->date, out->weekday, out->task_count, out->current_task_index);
     return 0;
@@ -310,5 +315,38 @@ int schedule_sync_mark_done(int task_id) {
     }
 
     ESP_LOGI(TAG, "Task %d marked done", task_id);
+    return 0;
+}
+
+int schedule_sync_advance(void) {
+    char url[192];
+    snprintf(url, sizeof(url), "%s/api/schedule/v1/advance", s_nas_url);
+
+    s_http_len = 0;
+    s_http_buf[0] = '\0';
+
+    esp_http_client_config_t config = {};
+    config.url = url;
+    config.method = HTTP_METHOD_POST;
+    config.event_handler = http_event_handler;
+    config.timeout_ms = HTTP_TIMEOUT_MS;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) return -1;
+
+    set_auth_header(client);
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_post_field(client, "{}", 2);
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    if (err != ESP_OK || status != 200) {
+        ESP_LOGE(TAG, "Advance failed: %s (HTTP %d)", esp_err_to_name(err), status);
+        return -1;
+    }
+
+    ESP_LOGI(TAG, "Schedule advanced to next task");
     return 0;
 }

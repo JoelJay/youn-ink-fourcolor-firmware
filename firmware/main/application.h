@@ -45,7 +45,10 @@ public:
     void OnDownLongPress();
     void OnWifiConfigComboLongPress();
     void OnBootClick();
+    void OnBootDoubleClick();
     void OnBootLongPress();
+    void AdvanceScheduleTask();
+    int LoadScheduleForUi();
 
 private:
     Application();
@@ -56,11 +59,12 @@ private:
     AudioService audio_service_;
     std::unique_ptr<ui::RawDrawUiManager> rawdraw_ui_manager_;
     esp_timer_handle_t sleep_timer_ = nullptr;
+    esp_timer_handle_t schedule_refresh_timer_ = nullptr;
 
     void ArmSyncSleepTimer();
     void EnterScheduledSleep();
     void EnterManualSleep();
-    int LoadScheduleForUi();
+    void ArmScheduleRefreshTimer(int seconds);
     void NoteButtonActivity();
     void EnterWifiConfigMode();
 };

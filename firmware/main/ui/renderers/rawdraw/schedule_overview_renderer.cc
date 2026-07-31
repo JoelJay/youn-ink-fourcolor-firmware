@@ -173,10 +173,15 @@ void ScheduleOverviewRenderer::DrawUpcomingSection(uint8_t* fb, int w, int h) {
     }
 
     if (card_index == 0) {
-        DrawRoundRect(fb, w, h, {10, kUpcomingY, w - 20, kUpcomingH}, 8,
-                      WHITE, RED, 2);
-        DrawCenteredText(fb, w, h, 10, kUpcomingY, w - 20, kUpcomingH,
-                         "今天完成啦", &SourceHanSansSC_Schedule_36, RED);
+        if (manifest_.task_count == 0) {
+            DrawCenteredText(fb, w, h, 10, kUpcomingY, w - 20, kUpcomingH,
+                             "加载中...", &SourceHanSansSC_Regular_slim, BLACK);
+        } else {
+            DrawRoundRect(fb, w, h, {10, kUpcomingY, w - 20, kUpcomingH}, 8,
+                          WHITE, RED, 2);
+            DrawCenteredText(fb, w, h, 10, kUpcomingY, w - 20, kUpcomingH,
+                             "今天完成啦", &SourceHanSansSC_Schedule_36, RED);
+        }
     }
 }
 

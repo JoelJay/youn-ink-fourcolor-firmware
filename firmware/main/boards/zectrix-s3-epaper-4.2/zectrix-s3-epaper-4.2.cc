@@ -453,6 +453,14 @@ private:
             FactoryTestService::Instance().HandleButton(FactoryTestButton::kConfirmClick);
         });
 
+        // CONFIRM (BOOT) double click → manual refresh
+        confirm_button_.OnDoubleClick([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetRawDrawUiManager()) {
+                app.OnBootDoubleClick();
+            }
+        });
+
         // CONFIRM (BOOT) long press → voice PTT or factory test
         confirm_button_.OnLongPress([]() {
             auto& app = Application::GetInstance();

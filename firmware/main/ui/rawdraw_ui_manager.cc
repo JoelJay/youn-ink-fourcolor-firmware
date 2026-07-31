@@ -6,6 +6,8 @@
 #include "rawdraw_ui_manager.h"
 // Include LVGL-containing header FIRST so font_engine.h detects LVGL types
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
+#include "application.h"
+#include "wifi_manager.h"
 #include "rawdraw/style.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/theme.h"
@@ -827,53 +829,25 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     }
 
     // Schedule page navigation
-    if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootClick) {
-        if (schedule_overview_renderer_ && schedule_detail_renderer_) {
-            const auto& manifest = schedule_overview_renderer_->GetManifest();
-            int cur = manifest.current_task_index;
-            if (cur >= 0 && cur < manifest.task_count) {
-                schedule_detail_renderer_->SetTask(manifest.tasks[cur]);
-                SwitchPage(RawDrawPageId::ScheduleDetail);
-                return true;
-            }
-        }
-    }
-    if (current_page_ == RawDrawPageId::ScheduleDetail && event.type == rawdraw::ButtonEvent::kBootClick) {
-        if (schedule_detail_renderer_ && schedule_overview_renderer_) {
-            const auto& task = schedule_detail_renderer_->GetTask();
-            schedule_sync_mark_done(task.id);
-
-            schedule_manifest_t updated = {};
-            if (schedule_sync_fetch_manifest(&updated) == 0) {
-                schedule_overview_renderer_->SetManifest(updated);
-                bool all_done = true;
-                for (int i = 0; i < updated.task_count; i++) {
-                    if (strcmp(updated.tasks[i].status, "done") != 0 &&
-                        strcmp(updated.tasks[i].status, "skipped") != 0) {
-                        all_done = false;
-                        break;
-                    }
-                }
-                if (all_done && schedule_summary_renderer_) {
-                    schedule_summary_renderer_->SetManifest(updated);
-                    SwitchPage(RawDrawPageId::ScheduleSummary);
-                    return true;
-                }
-            }
-            SwitchPage(RawDrawPageId::ScheduleOverview);
-            return true;
-        }
-    }
-    if (current_page_ == RawDrawPageId::ScheduleDetail && event.type == rawdraw::ButtonEvent::kBootLongPress) {
-        SwitchPage(RawDrawPageId::ScheduleOverview);
-        return true;
-    }
-    if (current_page_ == RawDrawPageId::ScheduleSummary && event.type == rawdraw::ButtonEvent::kBootClick) {
-        SwitchPage(RawDrawPageId::ScheduleOverview);
-        return true;
-    }
     if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootLongPress) {
         SwitchPage(RawDrawPageId::Gallery);
+        return true;
+    }
+    if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootClick) {
+        Application::GetInstance().AdvanceScheduleTask();
+        return true;
+    }
+    if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootDoubleClick) {
+        ESP_LOGI(kTag, "Manual schedule refresh (BOOT double click)");
+        auto& app = Application::GetInstance();
+        if (!WifiManager::GetInstance().IsConnected()) {
+            ESP_LOGI(kTag, "WiFi not connected, starting station for manual refresh");
+            WifiManager::GetInstance().StartStation();
+        } else {
+            if (app.LoadScheduleForUi() > 0) {
+                RequestActivePageRefresh();
+            }
+        }
         return true;
     }
 

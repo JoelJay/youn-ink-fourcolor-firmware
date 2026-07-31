@@ -5,6 +5,7 @@
 #include "board.h"
 #include "common/epaper_sync_client.h"
 #include "common/schedule_sync_client.h"
+#include "common/tts_announcer.h"
 #include <esp_heap_caps.h>
 #include "common/photo_storage.h"
 #include "display.h"
@@ -121,6 +122,11 @@ Application::~Application() {
         esp_timer_delete(sleep_timer_);
         sleep_timer_ = nullptr;
     }
+    if (schedule_refresh_timer_ != nullptr) {
+        esp_timer_stop(schedule_refresh_timer_);
+        esp_timer_delete(schedule_refresh_timer_);
+        schedule_refresh_timer_ = nullptr;
+    }
 }
 
 void Application::Initialize() {
@@ -188,6 +194,12 @@ void Application::Initialize() {
         ESP_LOGI(kTag, "Schedule sync not configured");
     }
 
+    if (tts_announcer_init() == 0) {
+        ESP_LOGI(kTag, "TTS announcer ready");
+    } else {
+        ESP_LOGI(kTag, "TTS announcer not configured");
+    }
+
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
     rawdraw_ui_manager_ = std::make_unique<ui::RawDrawUiManager>();
     rawdraw_ui_manager_->Init(lcd, [lcd](const rawdraw::Rect&, bool urgent) {
@@ -197,6 +209,10 @@ void Application::Initialize() {
             lcd->RequestUrgentRefresh();
         }
     });
+
+    if (schedule_sync_is_configured()) {
+        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
+    }
 
     if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
         Settings gallery_nvs(kGalleryNamespace, false);
@@ -393,7 +409,11 @@ void Application::Initialize() {
                     epaper_sync_start();
                 }
                 if (LoadScheduleForUi() > 0) {
-                    rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
+                    if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+                        rawdraw_ui_manager_->RequestActivePageRefresh();
+                    } else {
+                        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
+                    }
                 }
                 ArmSyncSleepTimer();
                 break;
@@ -498,6 +518,13 @@ void Application::OnBootClick() {
     }
 }
 
+void Application::OnBootDoubleClick() {
+    ESP_LOGI(kTag, "BOOT double click");
+    if (rawdraw_ui_manager_) {
+        rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kBootDoubleClick});
+    }
+}
+
 void Application::OnBootLongPress() {
     ESP_LOGI(kTag, "BOOT long press");
     NoteButtonActivity();
@@ -538,6 +565,10 @@ void Application::EnterWifiConfigMode() {
 }
 
 void Application::ArmSyncSleepTimer() {
+    if (schedule_sync_is_configured()) {
+        ESP_LOGI(kTag, "Sync sleep timer skipped: schedule mode uses refresh timer instead");
+        return;
+    }
     if (IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) {
         if (sleep_timer_ != nullptr) {
             esp_timer_stop(sleep_timer_);
@@ -638,12 +669,92 @@ int Application::LoadScheduleForUi() {
                 ESP_LOGE(kTag, "Schedule overview renderer unavailable");
                 task_count = -1;
             }
+
+            // Announce current task via TTS if it changed
+            if (task_count > 0 && tts_announcer_is_configured()) {
+                int idx = manifest->current_task_index;
+                if (idx >= 0 && idx < task_count) {
+                    static int s_last_announced_task_id = -1;
+                    int current_id = manifest->tasks[idx].id;
+                    if (current_id != s_last_announced_task_id) {
+                        s_last_announced_task_id = current_id;
+                        char tts_text[128];
+                        snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
+                                 manifest->child_name, manifest->tasks[idx].name);
+                        tts_announce_async(tts_text);
+                    }
+                }
+            }
         } else {
             ESP_LOGI(kTag, "Schedule manifest contains no tasks");
+        }
+
+        int refresh_secs = manifest->next_sync_seconds;
+        if (refresh_secs > 0) {
+            ArmScheduleRefreshTimer(refresh_secs);
         }
     }
     free(manifest);
     return task_count;
+}
+
+void Application::ArmScheduleRefreshTimer(int seconds) {
+    if (seconds <= 0) return;
+
+    if (schedule_refresh_timer_ == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            ESP_LOGI(kTag, "Schedule refresh timer fired, re-fetching manifest");
+            int task_count = app->LoadScheduleForUi();
+            if (task_count > 0) {
+                if (app->rawdraw_ui_manager_) {
+                    auto* overview = app->rawdraw_ui_manager_->GetScheduleOverviewRenderer();
+                    bool all_done = false;
+                    if (overview) {
+                        const auto& m = overview->GetManifest();
+                        all_done = (m.current_task_index >= m.task_count);
+                    }
+                    if (app->rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+                        app->rawdraw_ui_manager_->RequestActivePageRefresh();
+                    }
+                    if (all_done) {
+                        ESP_LOGI(kTag, "All tasks done for today, entering deep sleep");
+                        esp_wifi_disconnect();
+                        esp_wifi_stop();
+                        esp_sleep_enable_ext0_wakeup(
+                            static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
+                        esp_deep_sleep_start();
+                    }
+                }
+            }
+        };
+        args.arg = this;
+        args.dispatch_method = ESP_TIMER_TASK;
+        args.name = "schedule_refresh";
+        ESP_ERROR_CHECK(esp_timer_create(&args, &schedule_refresh_timer_));
+    }
+    esp_timer_stop(schedule_refresh_timer_);
+    int64_t delay_us = static_cast<int64_t>(seconds) * 1000000LL;
+    ESP_LOGI(kTag, "Schedule refresh in %d seconds", seconds);
+    ESP_ERROR_CHECK(esp_timer_start_once(schedule_refresh_timer_, delay_us));
+}
+
+void Application::AdvanceScheduleTask() {
+    if (!schedule_sync_is_configured()) return;
+
+    ESP_LOGI(kTag, "Manual advance: calling NAS /advance");
+    if (schedule_sync_advance() != 0) {
+        ESP_LOGW(kTag, "Advance request failed");
+        return;
+    }
+
+    if (LoadScheduleForUi() > 0) {
+        if (rawdraw_ui_manager_ &&
+            rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+            rawdraw_ui_manager_->RequestActivePageRefresh();
+        }
+    }
 }
 
 void Application::Run() {
