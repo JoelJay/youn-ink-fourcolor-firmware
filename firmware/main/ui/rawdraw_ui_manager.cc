@@ -213,6 +213,7 @@ const char* RawDrawUiManager::GetPageTitle(RawDrawPageId page) {
         case RawDrawPageId::ScheduleOverview: return "今日计划";
         case RawDrawPageId::ScheduleDetail: return "当前任务";
         case RawDrawPageId::ScheduleSummary: return "晚间总结";
+        case RawDrawPageId::Home: return "首页";
         default:               return "未知";
     }
 }
@@ -225,7 +226,7 @@ RawDrawUiManager::RawDrawUiManager()
     : lcd_(nullptr)
     , width_(Style::kScreenWidth)
     , height_(Style::kScreenHeight)
-    , current_page_(RawDrawPageId::Gallery)
+    , current_page_(RawDrawPageId::Home)
     , refresh_cb_(nullptr)
     , full_refresh_pending_(false)
     , clock_(rawdraw::kClockX, rawdraw::kClockY, &font_zectrix_16_1)
@@ -250,6 +251,7 @@ RawDrawUiManager::RawDrawUiManager()
     font_metrics_renderer_ = std::make_unique<rawdraw::FontMetricsRenderer>();
     ap_transfer_renderer_ = std::make_unique<rawdraw::ApTransferRenderer>();
     ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
+    home_renderer_ = std::make_unique<rawdraw::HomeRenderer>();
     // Schedule renderers are lazy-initialized via EnsureScheduleRenderers()
     // to avoid PSRAM allocation before WiFi driver starts (prevents Cache/MMU faults).
     ap_transfer_server_->SetStateCallback(
@@ -322,7 +324,7 @@ RawDrawUiManager::RawDrawUiManager()
     });
 
     // Initialize status bar defaults
-    status_bar_data_.page_title = GetPageTitle(RawDrawPageId::Gallery);
+    status_bar_data_.page_title = GetPageTitle(RawDrawPageId::Home);
     status_bar_data_.wifi_connected = false;
     status_bar_data_.server_connected = false;
     status_bar_data_.battery_level = -1;
@@ -568,6 +570,7 @@ rawdraw::PageRenderer* RawDrawUiManager::GetRendererForPage(RawDrawPageId page) 
         case RawDrawPageId::ScheduleOverview: return schedule_overview_renderer_.get();
         case RawDrawPageId::ScheduleDetail: return schedule_detail_renderer_.get();
         case RawDrawPageId::ScheduleSummary: return schedule_summary_renderer_.get();
+        case RawDrawPageId::Home: return home_renderer_.get();
         default:               return nullptr;
     }
 }
@@ -658,8 +661,10 @@ bool RawDrawUiManager::TryDisplayCurrentPhotoRaw4Color() {
     return shown;
 }
 
-const std::array<RawDrawUiManager::QuickSwitchItem, 2>& RawDrawUiManager::GetQuickSwitchItems() {
-    static const std::array<QuickSwitchItem, 2> kItems = {{
+const std::array<RawDrawUiManager::QuickSwitchItem, 4>& RawDrawUiManager::GetQuickSwitchItems() {
+    static const std::array<QuickSwitchItem, 4> kItems = {{
+        {RawDrawPageId::Home, "首页", FA_SETTINGS_DATABASE},
+        {RawDrawPageId::ScheduleOverview, "儿童日程", FA_SETTINGS_CALENDAR},
         {RawDrawPageId::Gallery, "相册", FA_SETTINGS_IMAGE},
         {RawDrawPageId::Settings, "设置", FA_SETTINGS_GEAR},
 #if 0
@@ -828,6 +833,14 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return true;
     }
 
+    // Home launcher: BOOT enters the selected app
+    if (current_page_ == RawDrawPageId::Home && event.type == rawdraw::ButtonEvent::kBootClick) {
+        if (home_renderer_) {
+            RunHomeAction(home_renderer_->GetSelectedAction());
+        }
+        return true;
+    }
+
     // Schedule page navigation
     if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootLongPress) {
         SwitchPage(RawDrawPageId::Gallery);
@@ -879,6 +892,31 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     }
 
     return handled;
+}
+
+void RawDrawUiManager::RunHomeAction(rawdraw::HomeAction action) {
+    switch (action) {
+        case rawdraw::HomeAction::OpenSchedule:
+            ESP_LOGI(kTag, "Home: open schedule overview");
+            SwitchPage(RawDrawPageId::ScheduleOverview);
+            break;
+        case rawdraw::HomeAction::OpenGallery:
+            ESP_LOGI(kTag, "Home: open gallery");
+            SwitchPage(RawDrawPageId::Gallery);
+            break;
+        case rawdraw::HomeAction::StartApTransfer:
+            ESP_LOGI(kTag, "Home: start AP transfer mode");
+            StartApTransferMode();
+            break;
+        case rawdraw::HomeAction::StartWifiConfig:
+            ESP_LOGI(kTag, "Home: enter WiFi config mode");
+            Application::GetInstance().EnterWifiConfigMode();
+            break;
+        case rawdraw::HomeAction::OpenSettings:
+            ESP_LOGI(kTag, "Home: open settings");
+            SwitchPage(RawDrawPageId::Settings);
+            break;
+    }
 }
 
 // ============================================================

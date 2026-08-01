@@ -49,6 +49,7 @@ public:
     void OnBootLongPress();
     void AdvanceScheduleTask();
     int LoadScheduleForUi();
+    void EnterWifiConfigMode();
 
 private:
     Application();
@@ -66,7 +67,6 @@ private:
     void EnterManualSleep();
     void ArmScheduleRefreshTimer(int seconds);
     void NoteButtonActivity();
-    void EnterWifiConfigMode();
 };
 
 #endif  // _APPLICATION_H_

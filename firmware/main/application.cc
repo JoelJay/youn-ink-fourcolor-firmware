@@ -6,6 +6,7 @@
 #include "common/epaper_sync_client.h"
 #include "common/schedule_sync_client.h"
 #include "common/tts_announcer.h"
+#include "common/voice_command.h"
 #include <esp_heap_caps.h>
 #include "common/photo_storage.h"
 #include "display.h"
@@ -200,6 +201,10 @@ void Application::Initialize() {
         ESP_LOGI(kTag, "TTS announcer not configured");
     }
 
+    if (voice_command_init() == 0) {
+        ESP_LOGI(kTag, "Voice command ready");
+    }
+
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
     rawdraw_ui_manager_ = std::make_unique<ui::RawDrawUiManager>();
     rawdraw_ui_manager_->Init(lcd, [lcd](const rawdraw::Rect&, bool urgent) {
@@ -210,9 +215,8 @@ void Application::Initialize() {
         }
     });
 
-    if (schedule_sync_is_configured()) {
-        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
-    }
+    // Boot always lands on the home launcher; schedule data (if configured)
+    // is loaded in the background once WiFi connects.
 
     if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
         Settings gallery_nvs(kGalleryNamespace, false);
@@ -408,12 +412,11 @@ void Application::Initialize() {
                     ESP_LOGI(kTag, "WiFi connected, starting NAS e-paper sync");
                     epaper_sync_start();
                 }
-                if (LoadScheduleForUi() > 0) {
-                    if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
-                        rawdraw_ui_manager_->RequestActivePageRefresh();
-                    } else {
-                        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
-                    }
+                // Load schedule data in the background but stay on the current
+                // page — boot lands on home and the user navigates explicitly.
+                if (LoadScheduleForUi() > 0 &&
+                    rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+                    rawdraw_ui_manager_->RequestActivePageRefresh();
                 }
                 ArmSyncSleepTimer();
                 break;
@@ -487,11 +490,19 @@ void Application::OnDownClick() {
 
 void Application::OnUpLongPress() {
     ESP_LOGI(kTag, "UP long press");
-    NoteButtonActivity();
-    if (rawdraw_ui_manager_ &&
-        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings) {
-        ESP_LOGI(kTag, "UP long press - leaving settings");
-        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+    Board::GetInstance().FlashActivityLed();
+    if (!rawdraw_ui_manager_) {
+        return;
+    }
+    if (rawdraw_ui_manager_->IsQuickSwitchOpen()) {
+        rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kUpLongPress});
+        return;
+    }
+    if (rawdraw_ui_manager_->GetCurrentPage() != ui::RawDrawPageId::Home) {
+        ESP_LOGI(kTag, "UP long press - back to home");
+        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Home);
+    } else {
+        rawdraw_ui_manager_->RequestActivePageRefresh();
     }
 }
 
@@ -534,6 +545,12 @@ void Application::OnBootLongPress() {
             rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
         }
         WifiManager::GetInstance().StartStation();
+        return;
+    }
+    if (rawdraw_ui_manager_ &&
+        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+        ESP_LOGI(kTag, "BOOT long press on schedule page → voice command");
+        voice_command_execute_async();
         return;
     }
     if (rawdraw_ui_manager_) {

@@ -34,6 +34,7 @@
 #include "ui/renderers/rawdraw/schedule_overview_renderer.h"
 #include "ui/renderers/rawdraw/schedule_detail_renderer.h"
 #include "ui/renderers/rawdraw/schedule_summary_renderer.h"
+#include "ui/renderers/rawdraw/home_renderer.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/theme.h"
 #include "rawdraw/style.h"
@@ -82,6 +83,7 @@ enum class RawDrawPageId {
     ScheduleOverview = 18,
     ScheduleDetail = 19,
     ScheduleSummary = 20,
+    Home = 21,
     Count,
 };
 
@@ -348,6 +350,7 @@ public:
     rawdraw::ScheduleOverviewRenderer* GetScheduleOverviewRenderer() { EnsureScheduleRenderers(); return schedule_overview_renderer_.get(); }
     rawdraw::ScheduleDetailRenderer* GetScheduleDetailRenderer() { EnsureScheduleRenderers(); return schedule_detail_renderer_.get(); }
     rawdraw::ScheduleSummaryRenderer* GetScheduleSummaryRenderer() { EnsureScheduleRenderers(); return schedule_summary_renderer_.get(); }
+    rawdraw::HomeRenderer* GetHomeRenderer() { return home_renderer_.get(); }
     void EnsureScheduleRenderers();
 
     // ============================================================
@@ -435,8 +438,8 @@ private:
     int width_ = 400;
     int height_ = 300;
 
-    // Current page
-    RawDrawPageId current_page_ = RawDrawPageId::Gallery;
+    // Current page (boot lands on the home launcher)
+    RawDrawPageId current_page_ = RawDrawPageId::Home;
 
     // Status bar
     RawDrawStatusBarData status_bar_data_;
@@ -464,6 +467,7 @@ private:
     std::unique_ptr<rawdraw::ScheduleOverviewRenderer> schedule_overview_renderer_;
     std::unique_ptr<rawdraw::ScheduleDetailRenderer> schedule_detail_renderer_;
     std::unique_ptr<rawdraw::ScheduleSummaryRenderer> schedule_summary_renderer_;
+    std::unique_ptr<rawdraw::HomeRenderer> home_renderer_;
 
     // Refresh callback (provided by CustomLcdDisplay)
     RefreshCallback refresh_cb_;
@@ -514,7 +518,8 @@ private:
     void RestoreQuickSwitchBacking(uint8_t* fb);
     void RedrawQuickSwitchOnly(uint8_t* fb);
     void RefreshRect(const rawdraw::Rect& rect, bool urgent = false);
-    static const std::array<QuickSwitchItem, 2>& GetQuickSwitchItems();
+    static const std::array<QuickSwitchItem, 4>& GetQuickSwitchItems();
+    void RunHomeAction(rawdraw::HomeAction action);
     void MarkAllRenderersFullRefresh();
 };
 

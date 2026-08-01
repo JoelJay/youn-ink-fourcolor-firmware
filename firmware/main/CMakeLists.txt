@@ -64,6 +64,7 @@ set(SOURCES
     "common/epaper_sync_client.cc"
     "common/schedule_sync_client.cc"
     "common/tts_announcer.cc"
+    "common/voice_command.cc"
     "ui/widgets/status_bar.cc"
     "ui/renderers/rawdraw/ebook_renderer.cc"
     "ui/renderers/rawdraw/chat_renderer.cc"
@@ -86,6 +87,7 @@ set(SOURCES
     "ui/renderers/rawdraw/schedule_overview_renderer.cc"
     "ui/renderers/rawdraw/schedule_detail_renderer.cc"
     "ui/renderers/rawdraw/schedule_summary_renderer.cc"
+    "ui/renderers/rawdraw/home_renderer.cc"
     "ui/rawdraw_ui_manager.cc"
     "ui/epd_refresh.cc"
     "streaming/text_chunker.cc"
@@ -155,5 +157,5 @@ target_compile_definitions(
     BUILTIN_TEXT_FONT=SourceHanSansSC_Regular_slim
     BUILTIN_ICON_FONT=font_zectrix_16_1
     PROJECT_VER=\"6.5.9\"  # F5: Make version available to renderer code
-    CONFIG_SCHEDULE_DEFAULT_NAS_URL=\"http://192.168.31.213:8787\"
+    CONFIG_SCHEDULE_DEFAULT_NAS_URL=\"http://172.18.209.164:8000\"
 )
