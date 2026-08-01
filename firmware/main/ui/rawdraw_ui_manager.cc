@@ -899,6 +899,7 @@ void RawDrawUiManager::RunHomeAction(rawdraw::HomeAction action) {
         case rawdraw::HomeAction::OpenSchedule:
             ESP_LOGI(kTag, "Home: open schedule overview");
             SwitchPage(RawDrawPageId::ScheduleOverview);
+            Application::GetInstance().LoadScheduleForUi();
             break;
         case rawdraw::HomeAction::OpenGallery:
             ESP_LOGI(kTag, "Home: open gallery");

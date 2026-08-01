@@ -157,5 +157,5 @@ target_compile_definitions(
     BUILTIN_TEXT_FONT=SourceHanSansSC_Regular_slim
     BUILTIN_ICON_FONT=font_zectrix_16_1
     PROJECT_VER=\"6.5.9\"  # F5: Make version available to renderer code
-    CONFIG_SCHEDULE_DEFAULT_NAS_URL=\"http://172.18.209.164:8000\"
+    CONFIG_SCHEDULE_DEFAULT_NAS_URL=\"http://192.168.31.213:8787\"
 )

@@ -687,8 +687,10 @@ int Application::LoadScheduleForUi() {
                 task_count = -1;
             }
 
-            // Announce current task via TTS if it changed
-            if (task_count > 0 && tts_announcer_is_configured()) {
+            // Announce current task via TTS only when on schedule page
+            if (task_count > 0 && tts_announcer_is_configured() &&
+                rawdraw_ui_manager_ &&
+                rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
                 int idx = manifest->current_task_index;
                 if (idx >= 0 && idx < task_count) {
                     static int s_last_announced_task_id = -1;
@@ -825,7 +827,8 @@ void Application::UpdateStatusBarForUi() {
     if (rawdraw_ui_manager_) {
         const bool wifi_connected = wifi_connected_.load(std::memory_order_acquire);
         const bool http_server_running = rawdraw_ui_manager_->IsHttpServerRunning();
-        ui::RawDrawStatusBarData data = rawdraw_ui_manager_->GetStatusBarData();
+        ui::RawDrawStatusBarData prev = rawdraw_ui_manager_->GetStatusBarData();
+        ui::RawDrawStatusBarData data = prev;
         data.page_title = ui::RawDrawUiManager::GetPageTitle(rawdraw_ui_manager_->GetCurrentPage());
         data.wifi_connected = wifi_connected;
         data.server_connected = http_server_running;
@@ -840,7 +843,13 @@ void Application::UpdateStatusBarForUi() {
                                      rawdraw_ui_manager_->IsLanHttpServerRunning()
                                          ? lan_ip
                                          : "");
-        rawdraw_ui_manager_->RequestActivePageRefresh();
+        bool changed = prev.wifi_connected != data.wifi_connected ||
+                       prev.server_connected != data.server_connected ||
+                       prev.battery_level != data.battery_level ||
+                       prev.page_title != data.page_title;
+        if (changed) {
+            rawdraw_ui_manager_->RequestActivePageRefresh();
+        }
     }
     return;
 }
