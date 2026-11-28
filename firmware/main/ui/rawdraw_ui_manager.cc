@@ -36,6 +36,7 @@ static constexpr const char* kRawDrawThemeNvsKey = "rawdraw_theme";
 // it disabled for now. To restore minute-by-minute clock updates later, flip
 // this to true after a safe status-bar-only refresh path exists.
 static constexpr bool kEnableMinuteClockRefresh = false;
+static constexpr int64_t kBootFrameDelayUs = 12 * 1000 * 1000;
 
 namespace ui {
 
@@ -419,21 +420,12 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb) {
     }
     ArmGallerySlideshowTimer();
 
-    // Clear and render initial frame
-    auto* fb = lcd_->GetFramebuffer();
-    if (fb) {
-        // Lock for thread safety
-        auto* mutex = lcd_->GetMutex();
-        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
-
-        rawdraw::Clear(fb, width_, height_);
-        RenderAll(fb, width_, height_);
-
-        if (mutex) xSemaphoreGive(mutex);
-
-        // Trigger initial full refresh
-        TriggerRefresh(true);
-    }
+    // Collect battery, Wi-Fi and clock startup updates before the first frame.
+    // Do not draw yet: the display task also samples framebuffer changes even
+    // without an explicit refresh request. Keep the retained image meanwhile.
+    boot_frame_deadline_us_.store(esp_timer_get_time() + kBootFrameDelayUs,
+                                  std::memory_order_release);
+    ESP_LOGI(kTag, "Boot frame deferred for up to 12 seconds; input bypasses wait");
 
     ESP_LOGI(kTag, "RawDraw UI Manager initialized: %dx%d, page=%s",
              width_, height_, GetPageTitle(current_page_));
@@ -463,12 +455,22 @@ rawdraw::ThemeId RawDrawUiManager::GetRawDrawTheme() const {
 }
 
 void RawDrawUiManager::EnsureScheduleRenderers() {
-    if (!schedule_overview_renderer_) {
+    std::call_once(schedule_renderers_once_, [this]() {
         ESP_LOGI(kTag, "Lazy-init schedule renderers");
         schedule_overview_renderer_ = std::make_unique<rawdraw::ScheduleOverviewRenderer>();
         schedule_detail_renderer_ = std::make_unique<rawdraw::ScheduleDetailRenderer>();
         schedule_summary_renderer_ = std::make_unique<rawdraw::ScheduleSummaryRenderer>();
-    }
+    });
+}
+
+bool RawDrawUiManager::HasScheduleTasks(bool require_editable) {
+    auto* overview = GetScheduleOverviewRenderer();
+    auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
+    if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+    const auto& manifest = overview->GetManifest();
+    const bool has_tasks = manifest.task_count > 0 && (!require_editable || !manifest.read_only);
+    if (mutex) xSemaphoreGive(mutex);
+    return has_tasks;
 }
 
 // ============================================================
@@ -727,6 +729,9 @@ void RawDrawUiManager::StopLanHttpServer() {
 // ============================================================
 
 bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
+    if (boot_frame_deadline_us_.load(std::memory_order_acquire) != 0) {
+        boot_frame_deadline_us_.store(esp_timer_get_time(), std::memory_order_release);
+    }
     if (event.type == rawdraw::ButtonEvent::kBootLongPress) {
         // AP transfer owns BOOT-long globally while the server is running, even
         // if a background display update temporarily moved the visible page.
@@ -847,7 +852,9 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return true;
     }
     if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootClick) {
-        Application::GetInstance().AdvanceScheduleTask();
+        if (HasScheduleTasks(true)) {
+            Application::GetInstance().AdvanceScheduleTask();
+        }
         return true;
     }
     if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootDoubleClick) {
@@ -857,9 +864,7 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
             ESP_LOGI(kTag, "WiFi not connected, starting station for manual refresh");
             WifiManager::GetInstance().StartStation();
         } else {
-            if (app.LoadScheduleForUi() > 0) {
-                RequestActivePageRefresh();
-            }
+            app.RequestScheduleSync();
         }
         return true;
     }
@@ -870,7 +875,15 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     }
 
     // Route event to active page renderer
-    bool handled = renderer->HandleInput(event);
+    bool handled;
+    if (current_page_ == RawDrawPageId::ScheduleOverview) {
+        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
+        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+        handled = renderer->HandleInput(event);
+        if (mutex) xSemaphoreGive(mutex);
+    } else {
+        handled = renderer->HandleInput(event);
+    }
 
     if (handled) {
         // Re-render the framebuffer with updated state
@@ -899,7 +912,10 @@ void RawDrawUiManager::RunHomeAction(rawdraw::HomeAction action) {
         case rawdraw::HomeAction::OpenSchedule:
             ESP_LOGI(kTag, "Home: open schedule overview");
             SwitchPage(RawDrawPageId::ScheduleOverview);
-            Application::GetInstance().LoadScheduleForUi();
+            Application::GetInstance().AnnouncCurrentTaskTts();
+            if (!HasScheduleTasks()) {
+                Application::GetInstance().RequestScheduleSync();
+            }
             break;
         case rawdraw::HomeAction::OpenGallery:
             ESP_LOGI(kTag, "Home: open gallery");
@@ -1346,6 +1362,10 @@ void RawDrawUiManager::RefreshRect(const rawdraw::Rect& rect, bool urgent) {
 
 void RawDrawUiManager::TriggerRefresh(bool urgent) {
     if (!lcd_) return;
+    // A direct page switch or button action can provide the first frame early.
+    if (boot_frame_deadline_us_.exchange(0, std::memory_order_acq_rel) != 0) {
+        urgent = true;
+    }
 
     // Use the framebuffer's dirty tracking
     // Mark the entire screen as dirty since we did a full clear + render
@@ -1525,6 +1545,17 @@ void RawDrawUiManager::OnTransientRefreshTimer(void* arg) {
 }
 
 void RawDrawUiManager::PumpClockRefresh() {
+    const int64_t boot_deadline = boot_frame_deadline_us_.load(std::memory_order_acquire);
+    if (boot_deadline != 0) {
+        if (esp_timer_get_time() < boot_deadline) return;
+        // Consume only requests already represented by this render. New updates
+        // arriving during rendering remain queued for the next pump.
+        active_page_refresh_pending_.exchange(false, std::memory_order_acq_rel);
+        transient_refresh_pending_.exchange(false, std::memory_order_acq_rel);
+        ESP_LOGI(kTag, "Rendering consolidated boot frame");
+        RefreshActivePage(true);
+        return;
+    }
     const bool page_pending = active_page_refresh_pending_.exchange(false, std::memory_order_acq_rel);
     const bool transient_pending = transient_refresh_pending_.exchange(false, std::memory_order_acq_rel);
     const bool slideshow_pending = gallery_slideshow_pending_.exchange(false, std::memory_order_acq_rel);

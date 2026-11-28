@@ -66,6 +66,8 @@ void ScheduleOverviewRenderer::Init(int width, int height) {
 
 void ScheduleOverviewRenderer::SetManifest(const schedule_manifest_t& manifest) {
     manifest_ = manifest;
+    has_manifest_ = true;
+    sync_failed_ = false;
     selected_upcoming_ = 0;
     illus_large_loaded_ = false;
     memset(illus_loaded_, 0, sizeof(illus_loaded_));
@@ -76,6 +78,16 @@ void ScheduleOverviewRenderer::Render(uint8_t* fb, int width, int height) {
     if (!fb) return;
     DrawRect(fb, width, {0, Style::kStatusBarHeight, width,
                          height - Style::kStatusBarHeight}, WHITE);
+    if (manifest_.task_count == 0) {
+        const char* message = sync_failed_ ? "日程同步失败" :
+                              has_manifest_ ? "今天暂无日程" : "加载中...";
+        DrawCenteredText(fb, width, height, 10, Style::kStatusBarHeight,
+                         width - 20, height - Style::kStatusBarHeight - 24,
+                         message, &SourceHanSansSC_Regular_slim, BLACK);
+        DrawFooter(fb, width, height);
+        needs_full_refresh_ = false;
+        return;
+    }
     DrawMainCard(fb, width, height);
     DrawUpcomingSection(fb, width, height);
     DrawFooter(fb, width, height);
@@ -89,7 +101,8 @@ void ScheduleOverviewRenderer::DrawMainCard(uint8_t* fb, int w, int h) {
 
     DrawRoundRect(fb, w, h, {kHeroX, kHeroY, kHeroW, kHeroH}, 10, YELLOW, BLACK, 2);
 
-    if (!illus_large_loaded_ && task.illus_lg_id[0] && task.illus_lg_sha[0] && illus_large_) {
+    if (!illus_large_loaded_ && task.illus_lg_id[0] &&
+        (task.illus_lg_sha[0] || manifest_.read_only) && illus_large_) {
         illus_large_loaded_ = schedule_sync_fetch_illustration(
             task.illus_lg_id, SCHEDULE_ILLUS_LARGE_W, SCHEDULE_ILLUS_LARGE_H,
             illus_large_, SCHEDULE_ILLUS_LARGE_SIZE) == 0;
@@ -104,20 +117,25 @@ void ScheduleOverviewRenderer::DrawMainCard(uint8_t* fb, int w, int h) {
     } else {
         DrawCenteredText(fb, w, h, kHeroImageX, kHeroImageY,
                          SCHEDULE_ILLUS_LARGE_W, SCHEDULE_ILLUS_LARGE_H,
-                         task.name, &SourceHanSansSC_Schedule_36, BLACK);
+                         task.name, manifest_.read_only ? &SourceHanSansSC_Regular_slim
+                                                        : &SourceHanSansSC_Schedule_36, BLACK);
     }
     DrawRoundRect(fb, w, h, {14, kHeroY + 5, 66, 20}, 5, RED, RED, 0);
-    DrawCenteredText(fb, w, h, 14, kHeroY + 5, 66, 20, "现在做",
+    DrawCenteredText(fb, w, h, 14, kHeroY + 5, 66, 20,
+                     manifest_.read_only ? "作息安排" : "现在做",
                      &SourceHanSansSC_Regular_slim, WHITE);
 
     DrawCenteredText(fb, w, h, kHeroTextX, kHeroY + 37, kHeroTextW, 48,
-                     task.name, &SourceHanSansSC_Schedule_36, BLACK);
+                     task.name, manifest_.read_only ? &SourceHanSansSC_Regular_slim
+                                                    : &SourceHanSansSC_Schedule_36, BLACK);
     if (task.duration[0]) {
         DrawCenteredText(fb, w, h, kHeroTextX, kHeroY + 87, kHeroTextW, 22,
                          task.duration, &SourceHanSansSC_Regular_slim, BLACK);
     }
 
-    DrawProgressDots(fb, w, h);
+    if (!manifest_.read_only) {
+        DrawProgressDots(fb, w, h);
+    }
 }
 
 void ScheduleOverviewRenderer::DrawProgressDots(uint8_t* fb, int w, int h) {
@@ -151,7 +169,8 @@ void ScheduleOverviewRenderer::DrawUpcomingSection(uint8_t* fb, int w, int h) {
         DrawRoundRect(fb, w, h, {x, kUpcomingY, kUpcomingW, kUpcomingH}, 7,
                       WHITE, selected ? RED : BLACK, selected ? 2 : 1);
 
-        if (!illus_loaded_[i] && task.illus_id[0] && task.illus_sha[0] && illus_small_buf_) {
+        if (!illus_loaded_[i] && task.illus_id[0] &&
+            (task.illus_sha[0] || manifest_.read_only) && illus_small_buf_) {
             illus_loaded_[i] = schedule_sync_fetch_illustration(
                 task.illus_id, SCHEDULE_ILLUS_SMALL_W, SCHEDULE_ILLUS_SMALL_H,
                 IllusSmall(i), SCHEDULE_ILLUS_SMALL_SIZE) == 0;
@@ -173,26 +192,37 @@ void ScheduleOverviewRenderer::DrawUpcomingSection(uint8_t* fb, int w, int h) {
     }
 
     if (card_index == 0) {
-        if (manifest_.task_count == 0) {
-            DrawCenteredText(fb, w, h, 10, kUpcomingY, w - 20, kUpcomingH,
-                             "加载中...", &SourceHanSansSC_Regular_slim, BLACK);
-        } else {
-            DrawRoundRect(fb, w, h, {10, kUpcomingY, w - 20, kUpcomingH}, 8,
-                          WHITE, RED, 2);
-            DrawCenteredText(fb, w, h, 10, kUpcomingY, w - 20, kUpcomingH,
-                             "今天完成啦", &SourceHanSansSC_Schedule_36, RED);
-        }
+        DrawRoundRect(fb, w, h, {10, kUpcomingY, w - 20, kUpcomingH}, 8,
+                      WHITE, RED, 2);
+        DrawCenteredText(fb, w, h, 10, kUpcomingY, w - 20, kUpcomingH,
+                         manifest_.read_only ? "今天最后一项" : "今天完成啦",
+                         manifest_.read_only ? &SourceHanSansSC_Regular_slim
+                                             : &SourceHanSansSC_Schedule_36, RED);
     }
 }
 
 void ScheduleOverviewRenderer::DrawFooter(uint8_t* fb, int w, int h) {
     FooterBar footer;
     footer.SetBounds(w, h);
-    footer.SetText("上/下 选择", nullptr, "确认 开始");
+    if (manifest_.task_count == 0 || manifest_.read_only) {
+        footer.SetText(manifest_.read_only ? "上/下 查看" : nullptr, nullptr, "双击 同步");
+    } else {
+        footer.SetText("上/下 选择", nullptr, "确认 开始");
+    }
     footer.Draw(fb, w, h);
 }
 
 bool ScheduleOverviewRenderer::HandleInput(const ButtonEvent& event) {
+    if (manifest_.read_only) {
+        int next = manifest_.current_task_index;
+        if (event.type == ButtonEvent::kUpClick) --next;
+        if (event.type == ButtonEvent::kDownClick) ++next;
+        if (next < 0 || next >= manifest_.task_count || next == manifest_.current_task_index) return false;
+        manifest_.current_task_index = next;
+        illus_large_loaded_ = false;
+        needs_full_refresh_ = true;
+        return true;
+    }
     if (event.type == ButtonEvent::kUpClick && selected_upcoming_ > 0) {
         --selected_upcoming_;
         needs_full_refresh_ = true;

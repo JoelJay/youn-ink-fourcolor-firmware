@@ -50,7 +50,7 @@ trap 'rm -rf "$task_temp_dir"' EXIT
 echo "Preserving the device's current NVS. Configure Wi-Fi once before the first use."
 echo "Backing up NVS (Wi-Fi and device settings) from $port..."
 "$python_bin" -m esptool --chip esp32s3 -p "$port" \
-    --before default-reset --after hard-reset \
+    --before default-reset --after no-reset \
     read-flash "$nvs_offset" "$nvs_size" "$nvs_backup"
 
 backup_size="$(wc -c < "$nvs_backup" | tr -d ' ')"
@@ -63,8 +63,10 @@ cp "$merged_bin" "$patched_bin"
 dd if="$nvs_backup" of="$patched_bin" bs=1 seek="$nvs_offset" conv=notrunc 2>/dev/null
 
 echo "Flashing merged firmware from 0x0000 with the saved NVS embedded..."
+# Stay in download mode between backup and write. Booting the application here
+# can make USB-JTAG unavailable before the second connection is established.
 "$python_bin" -m esptool --chip esp32s3 -p "$port" -b 460800 \
-    --before default-reset --after hard-reset \
+    --before no-reset --after hard-reset \
     write-flash 0x0000 "$patched_bin"
 
 echo "Flash complete. Preserved NVS backup: $nvs_backup"

@@ -39,6 +39,7 @@ typedef struct {
     schedule_task_t tasks[SCHEDULE_MAX_TASKS];
     int task_count;
     int next_sync_seconds;
+    bool read_only;
 } schedule_manifest_t;
 
 /**

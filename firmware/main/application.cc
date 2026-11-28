@@ -22,6 +22,7 @@
 #include <esp_wifi.h>
 
 #include <ctime>
+#include <mutex>
 
 namespace {
 
@@ -33,6 +34,7 @@ constexpr char kSlideshowIntervalKey[] = "slide_min";
 constexpr int kSettingsSlideshowIndex = 3;
 constexpr int kSettingsWifiIndex = 5;
 constexpr int kSettingsScheduleSyncIndex = 6;
+constexpr int kEmptyScheduleRetrySeconds = 300;
 constexpr int kSettingsHttpServerIndex = 7;
 constexpr int kSettingsLanIpIndex = 8;
 
@@ -388,17 +390,21 @@ void Application::Initialize() {
             case NetworkEvent::Connected:
                 ESP_LOGI(kTag, "WiFi connected: %s", data.c_str());
                 wifi_connected_.store(true, std::memory_order_release);
+                // The device spends most of its time idle between short NAS
+                // requests. MAX_MODEM keeps the association alive while
+                // allowing the radio to sleep between access-point beacons.
+                Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
                 StartSntpClockSyncOnce();
-                if (rawdraw_ui_manager_ && !rawdraw_ui_manager_->IsLanHttpServerRunning()) {
+                if (rawdraw_ui_manager_) {
                     const std::string ip = data.empty() ? WifiManager::GetInstance().GetIpAddress() : data;
-                    if (!ip.empty()) {
-                        const bool started = rawdraw_ui_manager_->StartLanHttpServer(ip);
-                        ESP_LOGI(kTag, "LAN HTTP server auto-start after WiFi: started=%d url=http://%s/",
-                                 started ? 1 : 0, ip.c_str());
-                        if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
-                            UpdateHttpServerSettingsItem(sr, started, started ? ip : "");
-                            UpdateLanIpSettingsItem(sr, ip);
-                        }
+                    if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
+                        // Keep the transfer server opt-in. It is still available
+                        // from Settings, but no longer keeps WiFi and the HTTP
+                        // task active after every reconnect or reboot.
+                        UpdateHttpServerSettingsItem(sr,
+                                                     rawdraw_ui_manager_->IsLanHttpServerRunning(),
+                                                     "");
+                        UpdateLanIpSettingsItem(sr, ip);
                     }
                 }
                 if (rawdraw_ui_manager_ &&
@@ -414,10 +420,7 @@ void Application::Initialize() {
                 }
                 // Load schedule data in the background but stay on the current
                 // page — boot lands on home and the user navigates explicitly.
-                if (LoadScheduleForUi() > 0 &&
-                    rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
-                    rawdraw_ui_manager_->RequestActivePageRefresh();
-                }
+                RequestScheduleSync();
                 ArmSyncSleepTimer();
                 break;
             case NetworkEvent::Disconnected:
@@ -663,7 +666,8 @@ void Application::EnterManualSleep() {
     esp_deep_sleep_start();
 }
 
-int Application::LoadScheduleForUi() {
+int Application::LoadScheduleForUi(bool* all_done) {
+    if (all_done) *all_done = false;
     if (!schedule_sync_is_configured() || !rawdraw_ui_manager_) {
         return -1;
     }
@@ -675,46 +679,89 @@ int Application::LoadScheduleForUi() {
         return -1;
     }
 
-    int task_count = -1;
-    if (schedule_sync_fetch_manifest(manifest) == 0) {
-        task_count = manifest->task_count;
+    // Connection, manual retry and the periodic timer can all request a sync.
+    static std::mutex load_mutex;
+    std::unique_lock<std::mutex> load_lock(load_mutex, std::try_to_lock);
+    if (!load_lock.owns_lock()) {
+        free(manifest);
+        return -1;
+    }
+
+    const int result = schedule_sync_fetch_manifest(manifest);
+    const int task_count = result >= 0 ? manifest->task_count : -1;
+    if (all_done && task_count > 0 && !manifest->read_only) {
+        *all_done = manifest->current_task_index >= task_count;
+    }
+    auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+    auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
+    if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+    if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+        if (result >= 0) {
+            overview->SetManifest(*manifest);
+        } else {
+            overview->SetSyncFailed(true);
+        }
+    }
+    if (display_mutex) xSemaphoreGive(display_mutex);
+    if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+        rawdraw_ui_manager_->RequestActivePageRefresh();
+    }
+    if (result >= 0) {
         if (task_count > 0) {
             ESP_LOGI(kTag, "Schedule loaded: %d tasks for %s", task_count, manifest->date);
-            if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
-                overview->SetManifest(*manifest);
-            } else {
-                ESP_LOGE(kTag, "Schedule overview renderer unavailable");
-                task_count = -1;
-            }
 
-            // Announce current task via TTS only when on schedule page
-            if (task_count > 0 && tts_announcer_is_configured() &&
-                rawdraw_ui_manager_ &&
-                rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
-                int idx = manifest->current_task_index;
-                if (idx >= 0 && idx < task_count) {
-                    static int s_last_announced_task_id = -1;
-                    int current_id = manifest->tasks[idx].id;
-                    if (current_id != s_last_announced_task_id) {
-                        s_last_announced_task_id = current_id;
-                        char tts_text[128];
-                        snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
-                                 manifest->child_name, manifest->tasks[idx].name);
-                        tts_announce_async(tts_text);
-                    }
-                }
+            if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+                AnnouncCurrentTaskTts();
             }
         } else {
             ESP_LOGI(kTag, "Schedule manifest contains no tasks");
         }
 
-        int refresh_secs = manifest->next_sync_seconds;
+        const int refresh_secs = result == 1 && manifest->next_sync_seconds <= 0
+            ? kEmptyScheduleRetrySeconds : manifest->next_sync_seconds;
         if (refresh_secs > 0) {
             ArmScheduleRefreshTimer(refresh_secs);
         }
     }
     free(manifest);
     return task_count;
+}
+
+void Application::RequestScheduleSync() {
+    if (!schedule_sync_is_configured() || !WifiManager::GetInstance().IsConnected() ||
+        schedule_sync_requested_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (xTaskCreate([](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            app->LoadScheduleForUi();
+            app->schedule_sync_requested_.store(false, std::memory_order_release);
+            vTaskDelete(nullptr);
+        }, "schedule_sync", 6144, this, 3, nullptr) != pdPASS) {
+        schedule_sync_requested_.store(false, std::memory_order_release);
+        ESP_LOGE(kTag, "Could not start schedule sync task");
+    }
+}
+
+void Application::AnnouncCurrentTaskTts() {
+    if (!tts_announcer_is_configured() || !rawdraw_ui_manager_) return;
+    auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer();
+    if (!overview) return;
+    char tts_text[128] = {};
+    auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+    auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
+    if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+    const auto& manifest = overview->GetManifest();
+    const int index = manifest.current_task_index;
+    static int last_announced_id = -1;
+    if (!manifest.read_only && index >= 0 && index < manifest.task_count &&
+        manifest.tasks[index].id != last_announced_id) {
+        last_announced_id = manifest.tasks[index].id;
+        snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
+                 manifest.child_name, manifest.tasks[index].name);
+    }
+    if (display_mutex) xSemaphoreGive(display_mutex);
+    if (tts_text[0]) tts_announce_async(tts_text);
 }
 
 void Application::ArmScheduleRefreshTimer(int seconds) {
@@ -725,18 +772,10 @@ void Application::ArmScheduleRefreshTimer(int seconds) {
         args.callback = [](void* arg) {
             auto* app = static_cast<Application*>(arg);
             ESP_LOGI(kTag, "Schedule refresh timer fired, re-fetching manifest");
-            int task_count = app->LoadScheduleForUi();
+            bool all_done = false;
+            int task_count = app->LoadScheduleForUi(&all_done);
             if (task_count > 0) {
                 if (app->rawdraw_ui_manager_) {
-                    auto* overview = app->rawdraw_ui_manager_->GetScheduleOverviewRenderer();
-                    bool all_done = false;
-                    if (overview) {
-                        const auto& m = overview->GetManifest();
-                        all_done = (m.current_task_index >= m.task_count);
-                    }
-                    if (app->rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
-                        app->rawdraw_ui_manager_->RequestActivePageRefresh();
-                    }
                     if (all_done) {
                         ESP_LOGI(kTag, "All tasks done for today, entering deep sleep");
                         esp_wifi_disconnect();
@@ -822,7 +861,9 @@ void Application::UpdateStatusBarForUi() {
     int battery_level = -1;
     bool charging = false;
     bool discharging = false;
-    board.GetBatteryLevel(battery_level, charging, discharging);
+    if (!board.GetBatteryLevel(battery_level, charging, discharging)) {
+        battery_level = -1;
+    }
 
     if (rawdraw_ui_manager_) {
         const bool wifi_connected = wifi_connected_.load(std::memory_order_acquire);

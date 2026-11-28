@@ -17,15 +17,30 @@ idf.py menuconfig          # select panel and device options
 idf.py -p /dev/cu.usbmodemXXXX flash monitor
 ```
 
-When flashing a merged image from `0x0000`, preserve Wi-Fi and other NVS settings:
+When flashing the ESP32-S3 device, always write a full merged image starting from `0x0000` rather than partial app-only writes, and preserve Wi-Fi and device NVS settings:
 
 ```bash
 cd firmware
 make -C build merge-bin
-./tools/flash_merged_preserve_nvs.sh /dev/cu.usbmodemXXXX
+./tools/flash_merged_preserve_nvs.sh /dev/cu.usbmodem101 build/merged-binary.bin
 ```
 
-The script backs up the 16 KiB NVS partition, embeds it into the merged image, and then performs one verified full-chip-range write.
+`./tools/flash_merged_preserve_nvs.sh` backs up the 16 KiB NVS partition at `0x9000` (into `firmware/.flash-backups/`), embeds it into the merged image, keeps download mode active across read/write, and performs one verified write from `0x0000`. It defaults to `/dev/cu.usbmodem101` and `firmware/build/merged-binary.bin`; when using an out-of-tree build directory, always pass `<build_dir>/merged-binary.bin` explicitly as the second argument so a stale `firmware/build/merged-binary.bin` is not flashed by mistake. It also requires `esptool` in Python (`PATH` must include the ESP-IDF Python venv if `firmware/build/CMakeCache.txt` points to a nonexistent Python path).
+
+If `idf.py` is not in `PATH` or `~/esp`, check for the temporary macOS ESP-IDF v6.0 toolchain and out-of-tree build under `/private/tmp` (ephemeral across reboots):
+
+```bash
+cd firmware
+export IDF_TOOLS_PATH=/private/tmp/youn-ink-idf-tools
+source /private/tmp/youn-ink-idf-v6.0/export.sh
+
+BUILD_ROOT=/private/tmp/youn-ink-community-build.<id>   # or mktemp -d + cp sdkconfig "$BUILD_ROOT/sdkconfig"
+idf.py -B "$BUILD_ROOT/build" -DSDKCONFIG="$BUILD_ROOT/sdkconfig" build
+make -C "$BUILD_ROOT/build" merge-bin
+
+PATH="/private/tmp/youn-ink-idf-tools/python_env/idf6.0_py3.14_env/bin:$PATH" \
+  ./tools/flash_merged_preserve_nvs.sh /dev/cu.usbmodem101 "$BUILD_ROOT/build/merged-binary.bin"
+```
 
 For host-protocol changes, run `python3 server/mock_client.py --server ws://127.0.0.1:9001` while a compatible service is running. Add every new C/C++ source file to `firmware/main/CMakeLists.txt`; ESP-IDF will not compile an unregistered file.
 

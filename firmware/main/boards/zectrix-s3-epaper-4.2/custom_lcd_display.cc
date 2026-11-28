@@ -4,6 +4,7 @@
 
 #include <esp_log.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -325,7 +326,8 @@ static FrameDiffResult analyze_frame_diff(
         return result;
     }
 
-    const int bytes_per_row = (width + 7) >> 3;
+    // RawDraw stores 2bpp even when the output panel is monochrome.
+    const int bytes_per_row = (width * 2 + 7) >> 3;
     const size_t total_bytes = bytes_per_row * height;
     const size_t total_bits = total_bytes * 8;
 
@@ -557,6 +559,13 @@ void CustomLcdDisplay::refresh_task_loop() {
 
         // Take full-frame snapshot into tx_buf under mutex (avoid tearing)
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        // Requests received during debounce are represented by this snapshot.
+        // Consume their force flag here too, otherwise it forces another full
+        // cycle on the next iteration even when the pixels are identical.
+        urgent = urgent || urgent_refresh;
+        force_full = force_full || force_full_refresh_;
+        urgent_refresh = false;
+        force_full_refresh_ = false;
         memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
         xSemaphoreGive(dirty_mutex);
         last_sample_tick = xTaskGetTickCount();
@@ -573,7 +582,6 @@ void CustomLcdDisplay::refresh_task_loop() {
             maybe_log_stats(last_sample_tick);
             bool fire_idle_cb = false;
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
-            urgent_refresh = false;
             refresh_in_progress = false;
             UpdateDisplayBusyLocked();
             fire_idle_cb = CheckRefreshIdleLocked();
@@ -637,6 +645,10 @@ void CustomLcdDisplay::refresh_task_loop() {
         }
 
         stat_refresh++;
+        const int64_t refresh_start_us = esp_timer_get_time();
+        ESP_LOG_LEVEL_LOCAL(ESP_LOG_INFO, TAG, "EPD cycle #%u start: full=%d diff_bits=%u",
+                            (unsigned)stat_refresh, should_full ? 1 : 0,
+                            (unsigned)result.diff_bits);
         if (urgent) {
             stat_urgent++;
         }
@@ -660,6 +672,9 @@ void CustomLcdDisplay::refresh_task_loop() {
             prev_buffer_synced = true;
             partial_since_full++;
         }
+        ESP_LOG_LEVEL_LOCAL(ESP_LOG_INFO, TAG, "EPD cycle #%u done: %lld ms",
+                            (unsigned)stat_refresh,
+                            (long long)((esp_timer_get_time() - refresh_start_us) / 1000));
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
         refresh_in_progress = false;
         UpdateDisplayBusyLocked();

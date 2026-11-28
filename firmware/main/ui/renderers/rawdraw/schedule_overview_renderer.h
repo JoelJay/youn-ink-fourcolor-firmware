@@ -18,11 +18,14 @@ public:
     bool HandleInput(const ButtonEvent& event) override;
 
     void SetManifest(const schedule_manifest_t& manifest);
+    void SetSyncFailed(bool failed) { sync_failed_ = failed; }
     const schedule_manifest_t& GetManifest() const { return manifest_; }
     int GetSelectedUpcomingIndex() const { return selected_upcoming_; }
 
 private:
     schedule_manifest_t manifest_ = {};
+    bool has_manifest_ = false;
+    bool sync_failed_ = false;
     int selected_upcoming_ = 0;
 
     uint8_t* illus_small_buf_ = nullptr;

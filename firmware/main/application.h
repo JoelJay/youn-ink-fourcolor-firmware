@@ -48,7 +48,9 @@ public:
     void OnBootDoubleClick();
     void OnBootLongPress();
     void AdvanceScheduleTask();
-    int LoadScheduleForUi();
+    int LoadScheduleForUi(bool* all_done = nullptr);
+    void RequestScheduleSync();
+    void AnnouncCurrentTaskTts();
     void EnterWifiConfigMode();
 
 private:
@@ -57,6 +59,7 @@ private:
 
     std::atomic<DeviceState> state_{kDeviceStateUnknown};
     std::atomic<bool> wifi_connected_{false};
+    std::atomic<bool> schedule_sync_requested_{false};
     AudioService audio_service_;
     std::unique_ptr<ui::RawDrawUiManager> rawdraw_ui_manager_;
     esp_timer_handle_t sleep_timer_ = nullptr;

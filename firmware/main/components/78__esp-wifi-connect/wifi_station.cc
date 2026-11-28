@@ -1,4 +1,5 @@
 #include "wifi_station.h"
+#include "wifi_credentials.h"
 #include <cctype>
 #include <cstring>
 #include <algorithm>
@@ -833,7 +834,8 @@ void WifiStation::HandleScanResult() {
     for (int i = 0; i < ap_num; i++) {
         auto ap_record = ap_records[i];
         auto it = std::find_if(ssid_list.begin(), ssid_list.end(), [ap_record](const SsidItem& item) {
-            return strcmp((char *)ap_record.ssid, item.ssid.c_str()) == 0;
+            return strcmp((char *)ap_record.ssid, item.ssid.c_str()) == 0 &&
+                   wifi_credentials::Valid(item.ssid, item.IsEnterprise() ? std::string{} : item.password);
         });
         if (it != ssid_list.end()) {
             ESP_LOGI(TAG, "Found AP: %s, BSSID: %02x:%02x:%02x:%02x:%02x:%02x, RSSI: %d, Channel: %d, Authmode: %d",
@@ -879,10 +881,9 @@ void WifiStation::StartConnect() {
 
     wifi_config_t wifi_config;
     bzero(&wifi_config, sizeof(wifi_config));
-    strlcpy((char *)wifi_config.sta.ssid, ap_record.ssid.c_str(), sizeof(wifi_config.sta.ssid));
-    if (ap_record.auth_type == WifiAuthType::Personal) {
-        strlcpy((char *)wifi_config.sta.password, ap_record.password.c_str(), sizeof(wifi_config.sta.password));
-    }
+    const bool assigned = wifi_credentials::Assign(
+        wifi_config.sta, ap_record.ssid,
+        ap_record.auth_type == WifiAuthType::Personal ? ap_record.password : std::string{});
     if (remember_bssid_) {
         wifi_config.sta.channel = ap_record.channel;
         memcpy(wifi_config.sta.bssid, ap_record.bssid, 6);
@@ -896,7 +897,8 @@ void WifiStation::StartConnect() {
         .identity = ap_record.identity,
         .anonymous_identity = ap_record.anonymous_identity,
     };
-    esp_err_t config_result = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    esp_err_t config_result = assigned ? esp_wifi_set_config(WIFI_IF_STA, &wifi_config)
+                                      : ESP_ERR_INVALID_ARG;
     if (config_result != ESP_OK || !ConfigureWifiAuthentication(credentials)) {
         ESP_LOGE(TAG, "Failed to configure authentication for SSID %s", ap_record.ssid.c_str());
         if (!connect_queue_.empty()) {
@@ -1045,7 +1047,9 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
                 const auto& ssid_list = SsidManager::GetInstance().GetSsidList();
                 auto it = std::find_if(ssid_list.begin(), ssid_list.end(),
                                        [&fast_ssid](const SsidItem& item) {
-                                           return item.ssid == fast_ssid;
+                                           return item.ssid == fast_ssid &&
+                                                  wifi_credentials::Valid(item.ssid, item.IsEnterprise() ?
+                                                      std::string{} : item.password);
                                        });
                 if (it != ssid_list.end()) {
                     this_->ssid_ = it->ssid;
@@ -1056,10 +1060,8 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
 
                     wifi_config_t wifi_config;
                     bzero(&wifi_config, sizeof(wifi_config));
-                    strlcpy((char *)wifi_config.sta.ssid, it->ssid.c_str(), sizeof(wifi_config.sta.ssid));
-                    if (!it->IsEnterprise()) {
-                        strlcpy((char *)wifi_config.sta.password, it->password.c_str(), sizeof(wifi_config.sta.password));
-                    }
+                    wifi_credentials::Assign(wifi_config.sta, it->ssid,
+                                             it->IsEnterprise() ? std::string{} : it->password);
                     wifi_config.sta.channel = fast_channel;
                     memcpy(wifi_config.sta.bssid, fast_bssid, 6);
                     wifi_config.sta.bssid_set = true;

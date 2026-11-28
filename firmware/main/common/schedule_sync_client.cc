@@ -10,8 +10,13 @@
 #include <nvs_flash.h>
 
 #include <cJSON.h>
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <strings.h>
 
 static const char* TAG = "sched_sync";
 
@@ -26,9 +31,32 @@ static char s_token[64] = {0};
 
 static char s_http_buf[HTTP_BUF_SIZE];
 static int s_http_len = 0;
+static time_t s_http_date = 0;
+
+static time_t utc_tm_to_time_t(const struct tm& utc) {
+    int y = utc.tm_year + 1900;
+    unsigned m = static_cast<unsigned>(utc.tm_mon + 1);
+    unsigned d = static_cast<unsigned>(utc.tm_mday);
+    y -= (m <= 2);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+    return static_cast<time_t>(days * 86400 + utc.tm_hour * 3600 + utc.tm_min * 60 + utc.tm_sec);
+}
 
 static esp_err_t http_event_handler(esp_http_client_event_t* evt) {
     switch (evt->event_id) {
+        case HTTP_EVENT_ON_HEADER: {
+            if (evt->header_key && evt->header_value && strcasecmp(evt->header_key, "Date") == 0) {
+                struct tm utc = {};
+                if (strptime(evt->header_value, "%a, %d %b %Y %H:%M:%S GMT", &utc)) {
+                    s_http_date = utc_tm_to_time_t(utc);
+                }
+            }
+            break;
+        }
         case HTTP_EVENT_ON_DATA: {
             int space = (int)HTTP_BUF_SIZE - s_http_len - 1;
             if (space > 0) {
@@ -97,6 +125,7 @@ static void set_auth_header(esp_http_client_handle_t client) {
 static int http_get_text(const char* url) {
     s_http_len = 0;
     s_http_buf[0] = '\0';
+    s_http_date = 0;
 
     esp_http_client_config_t config = {};
     config.url = url;
@@ -117,6 +146,117 @@ static int http_get_text(const char* url) {
         return -1;
     }
     return status;
+}
+
+static int parse_start_minutes(const char* start) {
+    int hours = 0;
+    int minutes = 0;
+    char extra;
+    if (!start || sscanf(start, "%2d:%2d%c", &hours, &minutes, &extra) != 2 ||
+        hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
+        return 24 * 60;
+    }
+    return hours * 60 + minutes;
+}
+
+static void copy_utf8_label(char* dest, size_t size, const char* source) {
+    size_t bytes = std::min(strlen(source), size - 1);
+    while (bytes > 0 && (static_cast<unsigned char>(source[bytes]) & 0xc0) == 0x80) {
+        --bytes;
+    }
+    memcpy(dest, source, bytes);
+    dest[bytes] = '\0';
+}
+
+// Calendar v2 expands fixed routines and enabled rules for days without a plan.
+static int fetch_calendar_routines(schedule_manifest_t* out) {
+    // The NAS supplies its UTC time even on a 204. Use it before SNTP is ready.
+    const time_t now = s_http_date > 0 ? s_http_date : time(nullptr);
+    struct tm local = {};
+    if (!localtime_r(&now, &local) || local.tm_year < 124) {
+        out->next_sync_seconds = 15;
+        return 1;
+    }
+    char date[16];
+    strftime(date, sizeof(date), "%Y-%m-%d", &local);
+    char url[224];
+    snprintf(url, sizeof(url), "%s/api/v2/schedule/week?start=%s&end=%s",
+             s_nas_url, date, date);
+    const int status = http_get_text(url);
+    if (status == 404 || status == 204) return 1;
+    if (status != 200) {
+        ESP_LOGW(TAG, "Calendar fallback HTTP %d", status);
+        return -1;
+    }
+
+    cJSON* root = cJSON_Parse(s_http_buf);
+    const cJSON* tasks = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "tasks"), date);
+    if (!cJSON_IsArray(tasks)) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    struct Entry {
+        const cJSON* task;
+        int start;
+    };
+    std::array<Entry, SCHEDULE_MAX_TASKS> entries;
+    int count = 0;
+    cJSON* item;
+    cJSON_ArrayForEach(item, tasks) {
+        const cJSON* id = cJSON_GetObjectItem(item, "id");
+        if (!cJSON_IsNumber(id) || id->valueint >= 0) continue;
+        const char* start = cJSON_GetStringValue(cJSON_GetObjectItem(item, "start_time"));
+        entries[count++] = {item, parse_start_minutes(start)};
+        if (count == SCHEDULE_MAX_TASKS) break;
+    }
+    if (count == 0) {
+        cJSON_Delete(root);
+        return 1;
+    }
+    std::stable_sort(entries.begin(), entries.begin() + count,
+                     [](const Entry& a, const Entry& b) { return a.start < b.start; });
+
+    const int now_minutes = local.tm_hour * 60 + local.tm_min;
+    out->current_task_index = count - 1;
+    out->read_only = true;
+    out->task_count = count;
+    out->next_sync_seconds = 300;
+    copy_utf8_label(out->date, sizeof(out->date), date);
+    bool selected = false;
+    for (int i = 0; i < count; ++i) {
+        const auto [task, start] = entries[i];
+        auto& target = out->tasks[i];
+        target.id = cJSON_GetObjectItem(task, "id")->valueint;
+        const char* label = cJSON_GetStringValue(cJSON_GetObjectItem(task, "short_title"));
+        if (!label || !*label) label = cJSON_GetStringValue(cJSON_GetObjectItem(task, "title"));
+        copy_utf8_label(target.name, sizeof(target.name), label && *label ? label : "日程");
+        const cJSON* minutes = cJSON_GetObjectItem(task, "duration_minutes");
+        const int duration = cJSON_IsNumber(minutes) ? std::clamp(minutes->valueint, 0, 24 * 60) : 0;
+        if (start >= 0 && start < 24 * 60) {
+            const int end = start + duration;
+            const unsigned start_h = static_cast<unsigned>(start / 60) % 24u;
+            const unsigned start_m = static_cast<unsigned>(start % 60) % 60u;
+            const unsigned end_h = static_cast<unsigned>(end / 60) % 24u;
+            const unsigned end_m = static_cast<unsigned>(end % 60) % 60u;
+            snprintf(target.duration, sizeof(target.duration), "%02u:%02u-%02u:%02u",
+                     start_h, start_m, end_h, end_m);
+            if (!selected && (start > now_minutes || end > now_minutes)) {
+                out->current_task_index = i;
+                selected = true;
+            }
+        }
+        const char* illustration = cJSON_GetStringValue(cJSON_GetObjectItem(task, "illustration"));
+        if (illustration && *illustration && strlen(illustration) + 3 < sizeof(target.illus_id) &&
+            strspn(illustration, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+                == strlen(illustration)) {
+            snprintf(target.illus_id, sizeof(target.illus_id), "%s_v2", illustration);
+            snprintf(target.illus_lg_id, sizeof(target.illus_lg_id), "%s_v2", illustration);
+        }
+    }
+    cJSON_Delete(root);
+    ESP_LOGI(TAG, "Calendar fallback: %s, %d read-only tasks", out->date, count);
+    return 0;
 }
 
 static void parse_task(cJSON* item, schedule_task_t* t) {
@@ -181,7 +321,7 @@ int schedule_sync_fetch_manifest(schedule_manifest_t* out) {
 
     int status = http_get_text(url);
     if (status < 0) return -1;
-    if (status == 204) return 1;
+    if (status == 204) return fetch_calendar_routines(out);
     if (status != 200) {
         ESP_LOGE(TAG, "Manifest HTTP %d", status);
         return -1;
@@ -209,6 +349,9 @@ int schedule_sync_fetch_manifest(schedule_manifest_t* out) {
     j = cJSON_GetObjectItem(root, "nextSyncSeconds");
     if (j) out->next_sync_seconds = j->valueint;
 
+    j = cJSON_GetObjectItem(root, "readOnly");
+    if (cJSON_IsBool(j)) out->read_only = cJSON_IsTrue(j);
+
     j = cJSON_GetObjectItem(root, "tasks");
     if (j && cJSON_IsArray(j)) {
         cJSON* task_item;
@@ -224,7 +367,9 @@ int schedule_sync_fetch_manifest(schedule_manifest_t* out) {
     cJSON_Delete(root);
 
     if (out->current_task_index >= out->task_count) {
-        out->current_task_index = out->task_count;
+        out->current_task_index = (out->read_only && out->task_count > 0)
+            ? (out->task_count - 1)
+            : out->task_count;
     }
 
     ESP_LOGI(TAG, "Manifest: %s %s, %d tasks, current=%d",
@@ -289,13 +434,9 @@ int schedule_sync_mark_done(int task_id) {
     char url[192];
     snprintf(url, sizeof(url), "%s/api/schedule/v1/task/%d/done", s_nas_url, task_id);
 
-    s_http_len = 0;
-    s_http_buf[0] = '\0';
-
     esp_http_client_config_t config = {};
     config.url = url;
     config.method = HTTP_METHOD_POST;
-    config.event_handler = http_event_handler;
     config.timeout_ms = HTTP_TIMEOUT_MS;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -322,13 +463,9 @@ int schedule_sync_advance(void) {
     char url[192];
     snprintf(url, sizeof(url), "%s/api/schedule/v1/advance", s_nas_url);
 
-    s_http_len = 0;
-    s_http_buf[0] = '\0';
-
     esp_http_client_config_t config = {};
     config.url = url;
     config.method = HTTP_METHOD_POST;
-    config.event_handler = http_event_handler;
     config.timeout_ms = HTTP_TIMEOUT_MS;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);

@@ -352,6 +352,7 @@ public:
     rawdraw::ScheduleSummaryRenderer* GetScheduleSummaryRenderer() { EnsureScheduleRenderers(); return schedule_summary_renderer_.get(); }
     rawdraw::HomeRenderer* GetHomeRenderer() { return home_renderer_.get(); }
     void EnsureScheduleRenderers();
+    bool HasScheduleTasks(bool require_editable = false);
 
     // ============================================================
     // Display dimensions
@@ -465,6 +466,7 @@ private:
     std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;
     std::unique_ptr<rawdraw::ApTransferServer> ap_transfer_server_;
     std::unique_ptr<rawdraw::ScheduleOverviewRenderer> schedule_overview_renderer_;
+    std::once_flag schedule_renderers_once_;
     std::unique_ptr<rawdraw::ScheduleDetailRenderer> schedule_detail_renderer_;
     std::unique_ptr<rawdraw::ScheduleSummaryRenderer> schedule_summary_renderer_;
     std::unique_ptr<rawdraw::HomeRenderer> home_renderer_;
@@ -485,6 +487,7 @@ private:
     std::atomic<bool> transient_refresh_pending_{false};
     std::atomic<bool> active_page_refresh_pending_{false};
     std::atomic<bool> gallery_slideshow_pending_{false};
+    std::atomic<int64_t> boot_frame_deadline_us_{0};
     int last_clock_minute_key_ = -1;
     int gallery_slideshow_interval_minutes_ = 0;
 
