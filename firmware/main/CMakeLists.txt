@@ -71,7 +71,6 @@ set(SOURCES
     "common/power_diag.cc"
     "common/epaper_sync_client.cc"
     "common/schedule_sync_client.cc"
-    "common/tts_announcer.cc"
     "common/voice_command.cc"
     "ui/widgets/status_bar.cc"
     "ui/renderers/rawdraw/home_renderer.cc"

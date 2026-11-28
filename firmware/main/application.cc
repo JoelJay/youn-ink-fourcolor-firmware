@@ -10,7 +10,6 @@
 #include "common/photo_storage.h"
 #include "common/power_diag.h"
 #include "common/schedule_sync_client.h"
-#include "common/tts_announcer.h"
 #include "common/voice_command.h"
 #include "common/weather_prefs.h"
 #include "common/weather_speaker.h"
@@ -288,12 +287,6 @@ void Application::Initialize() {
         ESP_LOGI(kTag, "Schedule sync client ready (fetch deferred until WiFi connects)");
     } else {
         ESP_LOGI(kTag, "Schedule sync not configured");
-    }
-
-    if (tts_announcer_init() == 0) {
-        ESP_LOGI(kTag, "TTS announcer ready");
-    } else {
-        ESP_LOGI(kTag, "TTS announcer not configured");
     }
 
     if (voice_command_init() == 0) {
@@ -863,16 +856,23 @@ void Application::OnWeatherFetched(bool ok, const ink::WeatherData& data) {
     page_speech_.store(spoken);
 }
 
-bool Application::SpeakWeather(const ink::WeatherData& data) {
+bool Application::SpeakText(const std::string& text) {
+    if (text.empty()) return false;
     AudioCodec* codec = Board::GetInstance().GetAudioCodec();
     if (codec != nullptr && codec->output_volume() <= 0) {
-        ESP_LOGI(kTag, "Volume is 0; skipping weather speech");
+        ESP_LOGI(kTag, "Volume is 0; skipping speech");
         return false;
     }
-    const std::string text = ink::BuildWeatherSpeech(data);
-    if (text.empty()) return false;
     ink::WeatherSpeaker::GetInstance().Speak(text);
     return true;
+}
+
+void Application::StopSpeech() {
+    ink::WeatherSpeaker::GetInstance().Stop();
+}
+
+bool Application::SpeakWeather(const ink::WeatherData& data) {
+    return SpeakText(ink::BuildWeatherSpeech(data));
 }
 
 bool Application::SpeakCachedWeather() {
@@ -1777,7 +1777,7 @@ void Application::RequestScheduleSync(bool allow_all_done_sleep) {
 }
 
 void Application::AnnouncCurrentTaskTts(bool force) {
-    if (!tts_announcer_is_configured() || !rawdraw_ui_manager_) return;
+    if (!rawdraw_ui_manager_) return;
     auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer();
     if (!overview) return;
     char tts_text[128] = {};
@@ -1819,7 +1819,7 @@ void Application::AnnouncCurrentTaskTts(bool force) {
         }
     }
     if (display_mutex) xSemaphoreGive(display_mutex);
-    if (tts_text[0]) tts_announce_async(tts_text);
+    if (tts_text[0]) SpeakText(tts_text);
 }
 
 void Application::ArmScheduleRefreshTimer(int seconds) {

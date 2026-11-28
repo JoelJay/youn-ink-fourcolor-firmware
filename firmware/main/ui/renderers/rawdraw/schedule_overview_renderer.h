@@ -20,7 +20,9 @@ public:
     void SetManifest(const schedule_manifest_t& manifest);
     void SetSyncFailed(bool failed) { sync_failed_ = failed; }
     const schedule_manifest_t& GetManifest() const { return manifest_; }
-    int GetSelectedUpcomingIndex() const { return selected_upcoming_; }
+    int GetVisibleTaskIndex() const {
+        return browsed_task_index_ >= 0 ? browsed_task_index_ : manifest_.current_task_index;
+    }
 
     bool HasLargeIllustration(int index) const;
     bool HasSmallIllustration(int index) const;
@@ -33,7 +35,7 @@ private:
     schedule_manifest_t manifest_ = {};
     bool has_manifest_ = false;
     bool sync_failed_ = false;
-    int selected_upcoming_ = 0;
+    int browsed_task_index_ = -1;
 
     uint8_t* illus_small_buf_ = nullptr;
     uint8_t* illus_large_buf_ = nullptr;

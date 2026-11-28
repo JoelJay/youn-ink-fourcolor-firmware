@@ -13,7 +13,6 @@
 
 #include "application.h"
 #include "schedule_sync_client.h"
-#include "tts_announcer.h"
 
 static const char* TAG = "voice_cmd";
 static const char* NVS_NAMESPACE = "epaper";
@@ -245,7 +244,7 @@ int voice_command_execute(void) {
     if (result == 1) {
         ESP_LOGI(TAG, "Command 'advance' recognized, updating schedule");
         Application::GetInstance().AdvanceScheduleTask();
-        tts_announce_async("好的，切换到下一个任务");
+        Application::GetInstance().SpeakText("好的，切换到下一个任务");
     } else if (result == 0) {
         ESP_LOGI(TAG, "No command recognized");
     }

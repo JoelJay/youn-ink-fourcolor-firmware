@@ -525,6 +525,7 @@ private:
     std::atomic<bool> clock_refresh_pending_{false};
     std::atomic<bool> transient_refresh_pending_{false};
     std::atomic<bool> active_page_refresh_pending_{false};
+    std::mutex home_nav_mutex_;  // Serialize selection, pending redraw dispatch, and confirmation.
     std::atomic<bool> gallery_slideshow_pending_{false};
     std::atomic<bool> input_refresh_locked_{false};
     static constexpr int kSettingsNavQueueCap = 8;

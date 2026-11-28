@@ -64,6 +64,8 @@ public:
     int LoadScheduleForUi(bool* all_done = nullptr);
     void RequestScheduleSync(bool allow_all_done_sleep = false);
     void AnnouncCurrentTaskTts(bool force = false);
+    bool SpeakText(const std::string& text);
+    void StopSpeech();
     void EnterWifiConfigMode();
 
 private:

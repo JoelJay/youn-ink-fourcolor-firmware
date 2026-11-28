@@ -168,6 +168,29 @@ static void copy_utf8_label(char* dest, size_t size, const char* source) {
     dest[bytes] = '\0';
 }
 
+static void align_refresh_to_task_boundary(schedule_manifest_t* manifest, const struct tm& local) {
+    char date[16];
+    if (!strftime(date, sizeof(date), "%Y-%m-%d", &local) ||
+        strcmp(manifest->date, date) != 0 || manifest->next_sync_seconds <= 0) {
+        return;
+    }
+    const int now_seconds = local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec;
+    int next_seconds = std::min(manifest->next_sync_seconds, 24 * 3600 - now_seconds);
+    for (int i = 0; i < manifest->task_count; ++i) {
+        const char* range = manifest->tasks[i].duration;
+        if (strlen(range) != 11 || range[5] != '-') continue;
+        char start[6] = {};
+        memcpy(start, range, sizeof(start) - 1);
+        for (const char* part : {static_cast<const char*>(start), range + 6}) {
+            const int boundary = parse_start_minutes(part) * 60;
+            if (boundary > now_seconds && boundary < 24 * 3600) {
+                next_seconds = std::min(next_seconds, boundary - now_seconds);
+            }
+        }
+    }
+    manifest->next_sync_seconds = next_seconds;
+}
+
 // Calendar v2 expands fixed routines and enabled rules for days without a plan.
 static int fetch_calendar_routines(schedule_manifest_t* out) {
     // The NAS supplies its UTC time even on a 204. Use it before SNTP is ready.
@@ -255,6 +278,7 @@ static int fetch_calendar_routines(schedule_manifest_t* out) {
         }
     }
     cJSON_Delete(root);
+    align_refresh_to_task_boundary(out, local);
     ESP_LOGI(TAG, "Calendar fallback: %s, %d read-only tasks", out->date, count);
     return 0;
 }
@@ -372,6 +396,9 @@ int schedule_sync_fetch_manifest(schedule_manifest_t* out) {
             : out->task_count;
     }
 
+    const time_t now = s_http_date > 0 ? s_http_date : time(nullptr);
+    struct tm local = {};
+    if (localtime_r(&now, &local)) align_refresh_to_task_boundary(out, local);
     ESP_LOGI(TAG, "Manifest: %s %s, %d tasks, current=%d",
              out->date, out->weekday, out->task_count, out->current_task_index);
     return 0;
