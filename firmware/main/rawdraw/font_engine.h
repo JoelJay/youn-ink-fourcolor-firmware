@@ -149,6 +149,7 @@ static inline uint32_t utf8_next(const char** pp) {
 
 FONT_DECLARE(SourceHanSansSC_Regular_slim);
 FONT_DECLARE(SourceHanSansSC_Medium_slim);
+FONT_DECLARE(SourceHanSansSC_Schedule_36);
 FONT_DECLARE(font_zectrix_16_1);
 FONT_DECLARE(font_zectrix_48_1);
 FONT_DECLARE(weather_icons_16);

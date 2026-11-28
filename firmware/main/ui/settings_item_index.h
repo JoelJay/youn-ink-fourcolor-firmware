@@ -22,6 +22,7 @@ constexpr int kSettingsNightRefreshIndex = 12;
 constexpr int kSettingsWifiIndex = 14;
 constexpr int kSettingsHttpServerIndex = 15;
 constexpr int kSettingsLanIpIndex = 16;
+constexpr int kSettingsScheduleSyncIndex = 17;
 
 }  // namespace ui
 

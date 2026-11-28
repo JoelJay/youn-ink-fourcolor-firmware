@@ -38,6 +38,25 @@ __LUCI_HEADER__
                         <div class="cbi-value-field"><input type="text" id="ssid" name="ssid" required readonly></div>
                     </div>
                     <div class="cbi-value">
+                        <label class="cbi-value-title" for="auth_type">认证方式 / Auth:</label>
+                        <div class="cbi-value-field">
+                            <select id="auth_type" name="auth_type">
+                                <option value="personal">普通 Wi-Fi（开放或 WPA/WPA2）</option>
+                                <option value="enterprise_peap_mschapv2">企业 Wi-Fi（PEAP + MSCHAPV2）</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="enterprise_fields" hidden>
+                        <div class="cbi-value">
+                            <label class="cbi-value-title" for="identity">身份 / Identity:</label>
+                            <div class="cbi-value-field"><input type="text" id="identity" name="identity" maxlength="127" autocomplete="username"></div>
+                        </div>
+                        <div class="cbi-value">
+                            <label class="cbi-value-title" for="anonymous_identity">匿名身份 / Anonymous:</label>
+                            <div class="cbi-value-field"><input type="text" id="anonymous_identity" name="anonymous_identity" maxlength="127"></div>
+                        </div>
+                    </div>
+                    <div class="cbi-value">
                         <label class="cbi-value-title" for="password" data-lang="password">Password:</label>
                         <div class="cbi-value-field"><input type="password" id="password" name="password"></div>
                     </div>
@@ -119,7 +138,21 @@ __LUCI_HEADER__
         const button = document.getElementById('button');
         const error = document.getElementById('error');
         const ssid = document.getElementById('ssid');
+        const authType = document.getElementById('auth_type');
+        const passwordInput = document.getElementById('password');
+        const identityInput = document.getElementById('identity');
+        let selectedApSecured = false;
         let support5G = false;
+
+        function toggleEnterpriseFields() {
+            const enterprise = authType.value === 'enterprise_peap_mschapv2';
+            document.getElementById('enterprise_fields').hidden = !enterprise;
+            identityInput.required = enterprise;
+            passwordInput.required = enterprise || selectedApSecured;
+            passwordInput.maxLength = enterprise ? 127 : 64;
+        }
+
+        authType.addEventListener('change', toggleEnterpriseFields);
 
         const translations = {
             'ar-SA': {
@@ -1072,10 +1105,15 @@ __LUCI_HEADER__
                     data.aps.forEach(ap => {
                         const tr = document.createElement('div');
                         tr.className = 'tr';
-                        const lock = ap.authmode === 0 ? 'Open' : 'PSK';
+                        const lock = ap.enterprise ? 'Enterprise' : (ap.authmode === 0 ? 'Open' : 'PSK');
                         tr.innerHTML = `<div class="td cbi-section-table-cell ssid"></div><div class="td">${ap.rssi} dBm</div><div class="td">${lock}</div>`;
                         tr.querySelector('.ssid').textContent = ap.ssid;
-                        tr.querySelector('.ssid').addEventListener('click', () => { ssid.value = ap.ssid; });
+                        tr.querySelector('.ssid').addEventListener('click', () => {
+                            ssid.value = ap.ssid;
+                            selectedApSecured = ap.authmode !== 0;
+                            authType.value = ap.enterprise ? 'enterprise_peap_mschapv2' : 'personal';
+                            toggleEnterpriseFields();
+                        });
                         table.appendChild(tr);
                     });
                     apList.appendChild(table);
@@ -1125,7 +1163,10 @@ __LUCI_HEADER__
 
             const payload = {
                 ssid: ssid.value,
-                password: document.getElementById('password').value
+                password: passwordInput.value,
+                auth_type: authType.value,
+                identity: identityInput.value,
+                anonymous_identity: document.getElementById('anonymous_identity').value
             };
 
             try {

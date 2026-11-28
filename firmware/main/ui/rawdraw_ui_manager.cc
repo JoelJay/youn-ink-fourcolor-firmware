@@ -6,6 +6,8 @@
 #include "rawdraw_ui_manager.h"
 // Include LVGL-containing header FIRST so font_engine.h detects LVGL types
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
+#include "application.h"
+#include "wifi_manager.h"
 #include "rawdraw/style.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/theme.h"
@@ -18,6 +20,7 @@
 #include "settings.h"
 #include "settings_item_index.h"
 #include "common/photo_storage.h"
+#include "common/schedule_sync_client.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -219,6 +222,10 @@ const char* RawDrawUiManager::GetPageTitle(RawDrawPageId page) {
         case RawDrawPageId::FontDebug:  return "对齐测试";
         case RawDrawPageId::FontMetrics: return "字体指标";
         case RawDrawPageId::APTransfer: return "传图模式";
+        case RawDrawPageId::ScheduleOverview: return "今日计划";
+        case RawDrawPageId::ScheduleDetail: return "当前任务";
+        case RawDrawPageId::ScheduleSummary: return "晚间总结";
+        case RawDrawPageId::Home: return "首页";
         default:               return "未知";
     }
 }
@@ -231,7 +238,7 @@ RawDrawUiManager::RawDrawUiManager()
     : lcd_(nullptr)
     , width_(Style::kScreenWidth)
     , height_(Style::kScreenHeight)
-    , current_page_(RawDrawPageId::Gallery)
+    , current_page_(RawDrawPageId::Home)
     , refresh_cb_(nullptr)
     , full_refresh_pending_(false)
     , clock_(rawdraw::kClockX, rawdraw::kClockY, &font_zectrix_16_1)
@@ -258,6 +265,9 @@ RawDrawUiManager::RawDrawUiManager()
     font_metrics_renderer_ = std::make_unique<rawdraw::FontMetricsRenderer>();
     ap_transfer_renderer_ = std::make_unique<rawdraw::ApTransferRenderer>();
     ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
+    home_renderer_ = std::make_unique<rawdraw::HomeRenderer>();
+    // Schedule renderers are lazy-initialized via EnsureScheduleRenderers()
+    // to avoid PSRAM allocation before WiFi driver starts (prevents Cache/MMU faults).
     ap_transfer_server_->SetStateCallback(
         [this](rawdraw::ApTransferServer::ServerState state, const std::string& message) {
             if (!ap_transfer_renderer_) return;
@@ -328,7 +338,7 @@ RawDrawUiManager::RawDrawUiManager()
     });
 
     // Initialize status bar defaults
-    status_bar_data_.page_title = GetPageTitle(RawDrawPageId::Gallery);
+    status_bar_data_.page_title = GetPageTitle(RawDrawPageId::Home);
     status_bar_data_.wifi_connected = false;
     status_bar_data_.server_connected = false;
     status_bar_data_.battery_level = -1;
@@ -481,11 +491,35 @@ rawdraw::ThemeId RawDrawUiManager::GetRawDrawTheme() const {
     return rawdraw::ThemeManager::Get().CurrentId();
 }
 
+void RawDrawUiManager::EnsureScheduleRenderers() {
+    std::call_once(schedule_renderers_once_, [this]() {
+        ESP_LOGI(kTag, "Lazy-init schedule renderers");
+        schedule_overview_renderer_ = std::make_unique<rawdraw::ScheduleOverviewRenderer>();
+        schedule_detail_renderer_ = std::make_unique<rawdraw::ScheduleDetailRenderer>();
+        schedule_summary_renderer_ = std::make_unique<rawdraw::ScheduleSummaryRenderer>();
+    });
+}
+
+bool RawDrawUiManager::HasScheduleTasks(bool require_editable) {
+    auto* overview = GetScheduleOverviewRenderer();
+    auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
+    if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+    const auto& manifest = overview->GetManifest();
+    const bool has_tasks = manifest.task_count > 0 && (!require_editable || !manifest.read_only);
+    if (mutex) xSemaphoreGive(mutex);
+    return has_tasks;
+}
+
 // ============================================================
 // Page switching
 // ============================================================
 
 void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
+    if (page == RawDrawPageId::ScheduleOverview ||
+        page == RawDrawPageId::ScheduleDetail ||
+        page == RawDrawPageId::ScheduleSummary) {
+        EnsureScheduleRenderers();
+    }
     if (page == current_page_) {
         return;  // No change
     }
@@ -531,6 +565,11 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
 }
 
 void RawDrawUiManager::InitRenderer(RawDrawPageId page) {
+    if (page == RawDrawPageId::ScheduleOverview ||
+        page == RawDrawPageId::ScheduleDetail ||
+        page == RawDrawPageId::ScheduleSummary) {
+        EnsureScheduleRenderers();
+    }
     auto* renderer = GetRendererForPage(page);
     if (renderer) {
         renderer->Init(width_, height_);
@@ -539,6 +578,11 @@ void RawDrawUiManager::InitRenderer(RawDrawPageId page) {
 }
 
 void RawDrawUiManager::SetCurrentPageWithoutRender(RawDrawPageId page) {
+    if (page == RawDrawPageId::ScheduleOverview ||
+        page == RawDrawPageId::ScheduleDetail ||
+        page == RawDrawPageId::ScheduleSummary) {
+        EnsureScheduleRenderers();
+    }
     if (page == current_page_) {
         return;
     }
@@ -572,6 +616,10 @@ rawdraw::PageRenderer* RawDrawUiManager::GetRendererForPage(RawDrawPageId page) 
         case RawDrawPageId::FontDebug:  return font_debug_renderer_.get();
         case RawDrawPageId::FontMetrics: return font_metrics_renderer_.get();
         case RawDrawPageId::APTransfer: return ap_transfer_renderer_.get();
+        case RawDrawPageId::ScheduleOverview: return schedule_overview_renderer_.get();
+        case RawDrawPageId::ScheduleDetail: return schedule_detail_renderer_.get();
+        case RawDrawPageId::ScheduleSummary: return schedule_summary_renderer_.get();
+        case RawDrawPageId::Home: return home_renderer_.get();
         default:               return nullptr;
     }
 }
@@ -709,8 +757,10 @@ void RawDrawUiManager::SetInitialQuickSwitch(int index, int first_visible) {
     quick_switch_first_visible_ = first_visible;
 }
 
-const std::array<RawDrawUiManager::QuickSwitchItem, 4>& RawDrawUiManager::GetQuickSwitchItems() {
-    static const std::array<QuickSwitchItem, 4> kItems = {{
+const std::array<RawDrawUiManager::QuickSwitchItem, 6>& RawDrawUiManager::GetQuickSwitchItems() {
+    static const std::array<QuickSwitchItem, 6> kItems = {{
+        {RawDrawPageId::Home, "首页", FA_SETTINGS_DATABASE},
+        {RawDrawPageId::ScheduleOverview, "儿童日程", FA_SETTINGS_CALENDAR},
         {RawDrawPageId::Gallery, "相册", FA_SETTINGS_IMAGE},
         {RawDrawPageId::Weather, "天气", "\xef\x86\x85", &weather_icons_16},  // U+F185 sun
         {RawDrawPageId::Calendar, "日历", FA_SETTINGS_CALENDAR},
@@ -950,6 +1000,33 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return true;
     }
 
+    // Home launcher: BOOT enters the selected app
+    if (current_page_ == RawDrawPageId::Home && event.type == rawdraw::ButtonEvent::kBootClick) {
+        if (home_renderer_) {
+            RunHomeAction(home_renderer_->GetSelectedAction());
+        }
+        return true;
+    }
+
+    // Schedule page navigation
+    if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootClick) {
+        if (HasScheduleTasks(true)) {
+            Application::GetInstance().AdvanceScheduleTask();
+        }
+        return true;
+    }
+    if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootDoubleClick) {
+        ESP_LOGI(kTag, "Manual schedule refresh (BOOT double click)");
+        auto& app = Application::GetInstance();
+        if (!WifiManager::GetInstance().IsConnected()) {
+            ESP_LOGI(kTag, "WiFi not connected, starting station for manual refresh");
+            WifiManager::GetInstance().StartStation();
+        } else {
+            app.RequestScheduleSync();
+        }
+        return true;
+    }
+
     auto* renderer = GetActiveRenderer();
     if (!renderer) {
         if (settings_nav && !replaying) {
@@ -959,8 +1036,17 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return false;
     }
 
-    // Route event to active page renderer
-    bool handled = renderer->HandleInput(event);
+    // Route event to active page renderer (hold LCD mutex for schedule overview
+    // since background sync/prefetch updates its manifest under display_mutex).
+    bool handled;
+    if (current_page_ == RawDrawPageId::ScheduleOverview) {
+        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
+        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+        handled = renderer->HandleInput(event);
+        if (mutex) xSemaphoreGive(mutex);
+    } else {
+        handled = renderer->HandleInput(event);
+    }
 
     if (handled) {
         if (navigation_click) {
@@ -990,6 +1076,39 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     }
 
     return handled;
+}
+
+void RawDrawUiManager::RunHomeAction(rawdraw::HomeAction action) {
+    switch (action) {
+        case rawdraw::HomeAction::OpenSchedule:
+            ESP_LOGI(kTag, "Home: open schedule overview");
+            SwitchPage(RawDrawPageId::ScheduleOverview);
+            Application::GetInstance().AnnouncCurrentTaskTts();
+            if (!HasScheduleTasks()) {
+                Application::GetInstance().RequestScheduleSync();
+            }
+            break;
+        case rawdraw::HomeAction::OpenGallery:
+            ESP_LOGI(kTag, "Home: open gallery");
+            SwitchPage(RawDrawPageId::Gallery);
+            break;
+        case rawdraw::HomeAction::OpenWeather:
+            ESP_LOGI(kTag, "Home: open weather");
+            SwitchPage(RawDrawPageId::Weather);
+            break;
+        case rawdraw::HomeAction::OpenCalendar:
+            ESP_LOGI(kTag, "Home: open calendar");
+            SwitchPage(RawDrawPageId::Calendar);
+            break;
+        case rawdraw::HomeAction::StartApTransfer:
+            ESP_LOGI(kTag, "Home: start AP transfer mode");
+            StartApTransferMode();
+            break;
+        case rawdraw::HomeAction::OpenSettings:
+            ESP_LOGI(kTag, "Home: open settings");
+            SwitchPage(RawDrawPageId::Settings);
+            break;
+    }
 }
 
 // ============================================================

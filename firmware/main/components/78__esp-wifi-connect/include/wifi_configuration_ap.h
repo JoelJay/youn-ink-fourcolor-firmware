@@ -15,6 +15,7 @@
 #include <esp_wifi_types_generic.h>
 
 #include "dns_server.h"
+#include "ssid_manager.h"
 #include "sdkconfig.h"
 
 /**
@@ -44,7 +45,9 @@ public:
     void StartSmartConfig();
 #endif
     bool ConnectToWifi(const std::string &ssid, const std::string &password);
+    bool ConnectToWifi(const SsidItem &item);
     void Save(const std::string &ssid, const std::string &password);
+    void Save(const SsidItem &item);
     std::vector<wifi_ap_record_t> GetAccessPoints();
     std::string GetSsid();
     std::string GetPassword() const;
@@ -58,7 +61,7 @@ public:
     void ScheduleExitConfigMode();
 
 private:
-    void BeginAsyncProvision(const std::string& ssid, const std::string& password);
+    void BeginAsyncProvision(const SsidItem& item);
     static void ProvisionTask(void* arg);
 
     std::mutex mutex_;
@@ -74,8 +77,7 @@ private:
     bool is_connecting_ = false;
     std::atomic<bool> exit_scheduled_{false};
     std::atomic<int> provision_state_{0}; // 0 idle, 1 connecting, 2 success, 3 fail
-    std::string pending_ssid_;
-    std::string pending_password_;
+    SsidItem pending_item_;
     std::string provision_error_;
     esp_netif_t* ap_netif_ = nullptr;
     esp_netif_t* sta_netif_ = nullptr;

@@ -18,6 +18,7 @@
 #endif
 #include "ssid_manager.h"
 #include "wifi_credentials.h"
+#include "wifi_enterprise.h"
 #include "wifi_request_body.h"
 #include "netif_config.h"
 #include "sdkconfig.h"
@@ -373,6 +374,7 @@ void WifiConfigurationAp::StartWebServer()
                 cJSON_AddStringToObject(record, "ssid", (char*)this_->ap_records_[i].ssid);
                 cJSON_AddNumberToObject(record, "rssi", this_->ap_records_[i].rssi);
                 cJSON_AddNumberToObject(record, "authmode", this_->ap_records_[i].authmode);
+                cJSON_AddBoolToObject(record, "enterprise", this_->ap_records_[i].authmode == WIFI_AUTH_WPA2_ENTERPRISE);
                 char* buf = cJSON_PrintUnformatted(record);
                 cJSON_Delete(record);
                 if (!buf) return ESP_FAIL;
@@ -432,6 +434,9 @@ void WifiConfigurationAp::StartWebServer()
 
             cJSON *ssid_item = cJSON_GetObjectItemCaseSensitive(json, "ssid");
             cJSON *password_item = cJSON_GetObjectItemCaseSensitive(json, "password");
+            cJSON *auth_type_item = cJSON_GetObjectItemCaseSensitive(json, "auth_type");
+            cJSON *identity_item = cJSON_GetObjectItemCaseSensitive(json, "identity");
+            cJSON *anonymous_identity_item = cJSON_GetObjectItemCaseSensitive(json, "anonymous_identity");
 
             if (!cJSON_IsString(ssid_item) || (ssid_item->valuestring == NULL) || (strlen(ssid_item->valuestring) >= 33)) {
                 cJSON_Delete(json);
@@ -439,17 +444,48 @@ void WifiConfigurationAp::StartWebServer()
                 return ESP_OK;
             }
 
-            std::string ssid_str = ssid_item->valuestring;
-            std::string password_str = "";
+            SsidItem credentials;
+            credentials.ssid = ssid_item->valuestring;
+            if (cJSON_IsString(auth_type_item) && auth_type_item->valuestring != nullptr &&
+                strcmp(auth_type_item->valuestring, "enterprise_peap_mschapv2") == 0) {
+                credentials.auth_type = WifiAuthType::EnterprisePeapMschapv2;
+            }
+
             if (password_item && !cJSON_IsString(password_item)) {
                 cJSON_Delete(json);
                 httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid password type");
                 return ESP_OK;
             }
             if (cJSON_IsString(password_item) && password_item->valuestring) {
-                password_str = password_item->valuestring;
+                credentials.password = password_item->valuestring;
             }
-            if (!wifi_credentials::Valid(ssid_str, password_str)) {
+
+            if (credentials.IsEnterprise()) {
+                if (credentials.password.size() >= 128) {
+                    cJSON_Delete(json);
+                    httpd_resp_set_type(req, "application/json");
+                    httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Password is too long\"}");
+                    return ESP_OK;
+                }
+                if (!cJSON_IsString(identity_item) || identity_item->valuestring == nullptr ||
+                    strlen(identity_item->valuestring) == 0 || strlen(identity_item->valuestring) >= 128 ||
+                    credentials.password.empty()) {
+                    cJSON_Delete(json);
+                    httpd_resp_set_type(req, "application/json");
+                    httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Enterprise identity and password are required\"}");
+                    return ESP_OK;
+                }
+                credentials.identity = identity_item->valuestring;
+                if (cJSON_IsString(anonymous_identity_item) && anonymous_identity_item->valuestring != nullptr) {
+                    if (strlen(anonymous_identity_item->valuestring) >= 128) {
+                        cJSON_Delete(json);
+                        httpd_resp_set_type(req, "application/json");
+                        httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"Anonymous identity is too long\"}");
+                        return ESP_OK;
+                    }
+                    credentials.anonymous_identity = anonymous_identity_item->valuestring;
+                }
+            } else if (!wifi_credentials::Valid(credentials.ssid, credentials.password)) {
                 cJSON_Delete(json);
                 httpd_resp_set_type(req, "application/json");
                 httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"SSID must be 1-32 bytes; password must be empty, 8-63 bytes, or 64 hexadecimal digits\"}");
@@ -462,10 +498,10 @@ void WifiConfigurationAp::StartWebServer()
             auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
             int expected = 0;
             if (this_->provision_state_.compare_exchange_strong(expected, 1)) {
-                this_->BeginAsyncProvision(ssid_str, password_str);
+                this_->BeginAsyncProvision(credentials);
             } else if (expected == 3) {
                 this_->provision_state_.store(1);
-                this_->BeginAsyncProvision(ssid_str, password_str);
+                this_->BeginAsyncProvision(credentials);
             }
             cJSON_Delete(json);
             httpd_resp_set_type(req, "application/json");
@@ -755,30 +791,49 @@ void WifiConfigurationAp::StartWebServer()
 
 bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::string &password)
 {
-    if (!wifi_credentials::Valid(ssid, password)) {
-        ESP_LOGE(TAG, "Invalid WiFi credential length or PSK format");
+    return ConnectToWifi(SsidItem{ssid, password});
+}
+
+bool WifiConfigurationAp::ConnectToWifi(const SsidItem &item)
+{
+    if ((!item.IsEnterprise() && !wifi_credentials::Valid(item.ssid, item.password)) ||
+        (item.IsEnterprise() && (item.ssid.empty() || item.ssid.length() > 32 ||
+                                 item.identity.empty() || item.identity.length() >= 128 ||
+                                 item.password.empty() || item.password.length() >= 128 ||
+                                 item.anonymous_identity.length() >= 128))) {
+        ESP_LOGE(TAG, "Invalid WiFi credentials");
         return false;
     }
-    
+
+    wifi_config_t wifi_config;
+    bzero(&wifi_config, sizeof(wifi_config));
+    if (!wifi_credentials::Assign(wifi_config.sta, item.ssid,
+                                  item.IsEnterprise() ? std::string{} : item.password)) {
+        return false;
+    }
+    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_config.sta.failure_retry_cnt = 1;
+
     is_connecting_ = true;
     esp_wifi_scan_stop();
     xEventGroupClearBits(event_group_, WIFI_GOT_IP_BIT | WIFI_FAIL_BIT);
 
-    wifi_config_t wifi_config;
-    bzero(&wifi_config, sizeof(wifi_config));
-    wifi_credentials::Assign(wifi_config.sta, ssid, password);
-    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    wifi_config.sta.failure_retry_cnt = 1;
-    
     auto ret = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
-    if (ret == ESP_OK) ret = esp_wifi_connect();
+    if (ret != ESP_OK || !ConfigureWifiAuthentication(item)) {
+        ESP_LOGE(TAG, "Failed to configure WiFi %s", item.ssid.c_str());
+        esp_wifi_disconnect();
+        is_connecting_ = false;
+        return false;
+    }
+    ret = esp_wifi_connect();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to connect to WiFi: %d", ret);
         esp_wifi_disconnect();
         is_connecting_ = false;
         return false;
     }
-    ESP_LOGI(TAG, "Connecting to WiFi %s", ssid.c_str());
+    ESP_LOGI(TAG, "Connecting to WiFi %s (%s)", item.ssid.c_str(),
+             item.IsEnterprise() ? "PEAP/MSCHAPV2" : "personal/open");
 
     // Allow authentication and slower DHCP servers time to complete.
     EventBits_t bits = xEventGroupWaitBits(
@@ -793,18 +848,23 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
     is_connecting_ = false;
 
     if (bits & WIFI_GOT_IP_BIT) {
-        ESP_LOGI(TAG, "Connected to WiFi %s", ssid.c_str());
+        ESP_LOGI(TAG, "Connected to WiFi %s", item.ssid.c_str());
         return true;
     } else {
-        ESP_LOGE(TAG, "Failed to connect to WiFi %s", ssid.c_str());
+        ESP_LOGE(TAG, "Failed to connect to WiFi %s", item.ssid.c_str());
         return false;
     }
 }
 
 void WifiConfigurationAp::Save(const std::string &ssid, const std::string &password)
 {
-    ESP_LOGI(TAG, "Save SSID %s %d", ssid.c_str(), ssid.length());
-    SsidManager::GetInstance().AddSsid(ssid, password);
+    Save(SsidItem{ssid, password});
+}
+
+void WifiConfigurationAp::Save(const SsidItem &item)
+{
+    ESP_LOGI(TAG, "Save SSID %s", item.ssid.c_str());
+    SsidManager::GetInstance().AddSsid(item);
 }
 
 void WifiConfigurationAp::OnExitRequested(std::function<void()> callback)
@@ -812,12 +872,11 @@ void WifiConfigurationAp::OnExitRequested(std::function<void()> callback)
     on_exit_requested_ = callback;
 }
 
-void WifiConfigurationAp::BeginAsyncProvision(const std::string& ssid, const std::string& password)
+void WifiConfigurationAp::BeginAsyncProvision(const SsidItem& item)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        pending_ssid_ = ssid;
-        pending_password_ = password;
+        pending_item_ = item;
         provision_error_.clear();
     }
     xTaskCreate(&WifiConfigurationAp::ProvisionTask, "prov_connect", 8192, this, 5, nullptr);
@@ -826,16 +885,14 @@ void WifiConfigurationAp::BeginAsyncProvision(const std::string& ssid, const std
 void WifiConfigurationAp::ProvisionTask(void* arg)
 {
     auto* self = static_cast<WifiConfigurationAp*>(arg);
-    std::string ssid;
-    std::string password;
+    SsidItem item;
     {
         std::lock_guard<std::mutex> lock(self->mutex_);
-        ssid = self->pending_ssid_;
-        password = self->pending_password_;
+        item = self->pending_item_;
     }
-    bool ok = self->ConnectToWifi(ssid, password);
+    bool ok = self->ConnectToWifi(item);
     if (ok) {
-        self->Save(ssid, password);
+        self->Save(item);
         self->provision_state_.store(2);
         xTaskCreate([](void* ctx) {
             auto* s = static_cast<WifiConfigurationAp*>(ctx);

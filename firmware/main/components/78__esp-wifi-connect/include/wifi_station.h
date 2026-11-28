@@ -13,6 +13,7 @@
 #include <esp_wifi_types_generic.h>
 
 #include "network_probe_target.h"
+#include "ssid_manager.h"
 
 // WiFi power save level enumeration
 enum class WifiPowerSaveLevel {
@@ -24,6 +25,9 @@ enum class WifiPowerSaveLevel {
 struct WifiApRecord {
     std::string ssid;
     std::string password;
+    WifiAuthType auth_type;
+    std::string identity;
+    std::string anonymous_identity;
     int channel;
     wifi_auth_mode_t authmode;
     uint8_t bssid[6];

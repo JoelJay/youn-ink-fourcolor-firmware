@@ -5,9 +5,13 @@
 #include "boards/zectrix-s3-epaper-4.2/config.h"
 #include "board.h"
 #include "boards/zectrix/zectrix_nfc.h"
+#include "common/epaper_sync_client.h"
 #include "common/qweather_client.h"
 #include "common/photo_storage.h"
 #include "common/power_diag.h"
+#include "common/schedule_sync_client.h"
+#include "common/tts_announcer.h"
+#include "common/voice_command.h"
 #include "common/weather_prefs.h"
 #include "common/weather_speaker.h"
 #include "display.h"
@@ -16,6 +20,7 @@
 #include "ui/settings_item_index.h"
 #include "wifi_manager.h"
 
+#include <esp_heap_caps.h>
 #include <esp_mac.h>
 #include <esp_log.h>
 #include <esp_attr.h>
@@ -29,6 +34,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -44,10 +50,12 @@ using ui::kSettingsDayRefreshIndex;
 using ui::kSettingsHttpServerIndex;
 using ui::kSettingsLanIpIndex;
 using ui::kSettingsNightRefreshIndex;
+using ui::kSettingsScheduleSyncIndex;
 using ui::kSettingsSlideshowIndex;
 using ui::kSettingsVolumeIndex;
 using ui::kSettingsWeatherVoiceIndex;
 using ui::kSettingsWifiIndex;
+constexpr int kEmptyScheduleRetrySeconds = 300;
 constexpr int64_t kIdleSleepUs = 5LL * 60 * 1000 * 1000;
 // Cap on waiting for a busy fetch/announcement/refresh before sleeping anyway.
 constexpr int64_t kIdleBusyMaxDeferUs = 2LL * 60 * 1000 * 1000;
@@ -100,6 +108,10 @@ bool IsKnownRawDrawPage(int page) {
         case ui::RawDrawPageId::FontDebug:
         case ui::RawDrawPageId::FontMetrics:
         case ui::RawDrawPageId::APTransfer:
+        case ui::RawDrawPageId::ScheduleOverview:
+        case ui::RawDrawPageId::ScheduleDetail:
+        case ui::RawDrawPageId::ScheduleSummary:
+        case ui::RawDrawPageId::Home:
             return true;
         case ui::RawDrawPageId::Count:
             break;
@@ -204,7 +216,13 @@ void ConfigureDynamicFrequency() {
 
 Application::Application() = default;
 
-Application::~Application() = default;
+Application::~Application() {
+    if (schedule_refresh_timer_ != nullptr) {
+        esp_timer_stop(schedule_refresh_timer_);
+        esp_timer_delete(schedule_refresh_timer_);
+        schedule_refresh_timer_ = nullptr;
+    }
+}
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
@@ -235,6 +253,52 @@ void Application::Initialize() {
         ESP_LOGW(kTag, "Photo storage init failed");
     }
 
+    if (epaper_sync_init() == 0) {
+        ESP_LOGI(kTag, "NAS e-paper sync client ready");
+        epaper_sync_set_frame_callback([](const char* photo_id) {
+            ESP_LOGI(kTag, "NAS frame ready: %s", photo_id);
+            auto& app = Application::GetInstance();
+            if (auto* mgr = app.GetRawDrawUiManager()) {
+                mgr->ShowPhotoById(photo_id);
+            }
+        });
+        epaper_sync_set_done_callback([](int next_sync_seconds) {
+            ESP_LOGI(kTag, "NAS sync done, sleep in %d seconds", next_sync_seconds);
+            auto& app = Application::GetInstance();
+            if (app.IsSleepBlockedByPage()) {
+                ESP_LOGI(kTag, "Skipping auto-sleep: page blocks sleep");
+                return;
+            }
+            if (auto* mgr = app.GetRawDrawUiManager()) {
+                if (mgr->IsLanHttpServerRunning()) {
+                    ESP_LOGI(kTag, "Skipping auto-sleep: LAN HTTP server active");
+                    return;
+                }
+            }
+            app.epaper_sleep_seconds_.store(next_sync_seconds > 0 ? next_sync_seconds : 0,
+                                            std::memory_order_release);
+            app.epaper_sleep_requested_.store(true, std::memory_order_release);
+        });
+    } else {
+        ESP_LOGI(kTag, "NAS sync not configured (epaper), running in standalone mode");
+    }
+
+    if (schedule_sync_init() == 0) {
+        ESP_LOGI(kTag, "Schedule sync client ready (fetch deferred until WiFi connects)");
+    } else {
+        ESP_LOGI(kTag, "Schedule sync not configured");
+    }
+
+    if (tts_announcer_init() == 0) {
+        ESP_LOGI(kTag, "TTS announcer ready");
+    } else {
+        ESP_LOGI(kTag, "TTS announcer not configured");
+    }
+
+    if (voice_command_init() == 0) {
+        ESP_LOGI(kTag, "Voice command ready");
+    }
+
     const bool from_deep_sleep = esp_reset_reason() == ESP_RST_DEEPSLEEP;
     const bool timer_wake = from_deep_sleep &&
                             (esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0;
@@ -252,7 +316,8 @@ void Application::Initialize() {
     const bool restore_named_page =
         s_sleep_page == static_cast<int>(ui::RawDrawPageId::Settings) ||
         s_sleep_page == static_cast<int>(ui::RawDrawPageId::Weather) ||
-        s_sleep_page == static_cast<int>(ui::RawDrawPageId::Calendar);
+        s_sleep_page == static_cast<int>(ui::RawDrawPageId::Calendar) ||
+        s_sleep_page == static_cast<int>(ui::RawDrawPageId::ScheduleOverview);
     const bool restore_sleep_page = from_deep_sleep && IsKnownRawDrawPage(s_sleep_page) &&
                                     (quick_switch_was_open || restore_named_page);
     if (restore_sleep_page) {
@@ -407,6 +472,42 @@ void Application::Initialize() {
                              UpdateStatusBarForUi();
                          }});
         items.push_back({"局域网IP", "未获取", nullptr, rawdraw::SettingsItemType::Normal, false});
+        items.push_back({"日程同步", "点击测试", nullptr,
+                         rawdraw::SettingsItemType::Action, false,
+                         [this, sr]() {
+                             auto& wifi = WifiManager::GetInstance();
+                             if (!wifi_connected_.load(std::memory_order_acquire) && !wifi.IsConnected()) {
+                                 ESP_LOGW(kTag, "Manual schedule sync requires WiFi connection");
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex, "WiFi未连接");
+                                 if (rawdraw_ui_manager_) {
+                                     rawdraw_ui_manager_->RequestActivePageRefresh();
+                                 }
+                                 return;
+                             }
+                             if (!schedule_sync_is_configured()) {
+                                 ESP_LOGW(kTag, "Manual schedule sync is not configured");
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex, "未配置NAS");
+                                 if (rawdraw_ui_manager_) {
+                                     rawdraw_ui_manager_->RequestActivePageRefresh();
+                                 }
+                                 return;
+                             }
+
+                             ESP_LOGI(kTag, "Manual schedule sync requested from settings");
+                             const int task_count = LoadScheduleForUi();
+                             if (task_count > 0) {
+                                 char result[24];
+                                 snprintf(result, sizeof(result), "成功 %d条", task_count);
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex, result);
+                                 rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::ScheduleOverview);
+                             } else {
+                                 sr->UpdateItem(kSettingsScheduleSyncIndex,
+                                                task_count == 0 ? "暂无日程" : "同步失败");
+                                 if (rawdraw_ui_manager_) {
+                                     rawdraw_ui_manager_->RequestActivePageRefresh();
+                                 }
+                             }
+                         }});
         items.push_back({"省电模式", "手动进入", nullptr,
                          rawdraw::SettingsItemType::Action, false,
                          [this]() {
@@ -481,8 +582,8 @@ void Application::Initialize() {
                 if (rawdraw_ui_manager_ &&
                     rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::APTransfer &&
                     !rawdraw_ui_manager_->IsApTransferModeRunning()) {
-                    ESP_LOGI(kTag, "WiFi connected while config page is visible, returning to gallery");
-                    rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+                    ESP_LOGI(kTag, "WiFi connected while config page is visible, returning to home");
+                    rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Home);
                 }
                 if (defer_wake_refresh_ || (woke_for_refresh_ && !refresh_link_resolved_) ||
                     broadcast_wait_link_ || woke_for_broadcast_) {
@@ -509,6 +610,11 @@ void Application::Initialize() {
                     const bool fetch_started = StartWeatherFetch(false);
                     UpdateStatusBarForUi(!(fetch_started && weather_page));
                 }
+                if (epaper_sync_is_configured() && !epaper_sync_is_running()) {
+                    ESP_LOGI(kTag, "WiFi connected, starting NAS e-paper sync");
+                    epaper_sync_start();
+                }
+                RequestScheduleSync();
                 break;
             case NetworkEvent::Disconnected:
                 ESP_LOGI(kTag, "WiFi disconnected");
@@ -1286,13 +1392,16 @@ void Application::OnUpLongPress() {
     MarkUserActivity();
     Board::GetInstance().FlashActivityLed();
     if (!rawdraw_ui_manager_) return;
+    if (rawdraw_ui_manager_->IsQuickSwitchOpen()) {
+        rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kUpLongPress});
+        return;
+    }
     if (BeginVolumeRepeat(rawdraw::SettingsRenderer::kSliderLongPressStep)) return;
-    rawdraw_ui_manager_->RequestActivePageRefresh();
-    const auto page = rawdraw_ui_manager_->GetCurrentPage();
-    if (page == ui::RawDrawPageId::Settings || page == ui::RawDrawPageId::Weather ||
-        page == ui::RawDrawPageId::Calendar) {
-        ESP_LOGI(kTag, "UP long press - returning to gallery");
-        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+    if (rawdraw_ui_manager_->GetCurrentPage() != ui::RawDrawPageId::Home) {
+        ESP_LOGI(kTag, "UP long press - back to home");
+        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Home);
+    } else {
+        rawdraw_ui_manager_->RequestActivePageRefresh();
     }
 }
 
@@ -1340,9 +1449,15 @@ void Application::OnBootLongPress() {
     if (WifiManager::GetInstance().IsConfigMode()) {
         ESP_LOGI(kTag, "BOOT long press - exiting WiFi config AP");
         if (rawdraw_ui_manager_) {
-            rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+            rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Home);
         }
         WifiManager::GetInstance().StartStation();
+        return;
+    }
+    if (rawdraw_ui_manager_ &&
+        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+        ESP_LOGI(kTag, "BOOT long press on schedule page -> voice command");
+        voice_command_execute_async();
         return;
     }
     if (rawdraw_ui_manager_) {
@@ -1390,6 +1505,8 @@ bool Application::IsBusyForSleep() {
     return ink::QWeatherClient::GetInstance().IsFetching() ||
            ink::WeatherSpeaker::GetInstance().IsSpeaking() ||
            broadcast_pending_.load() || !audio_service_.IsIdle() ||
+           schedule_sync_requested_.load(std::memory_order_acquire) ||
+           schedule_advance_requested_.load(std::memory_order_acquire) ||
            (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsDisplayRefreshPending());
 }
 
@@ -1420,7 +1537,283 @@ void Application::WaitForDisplayRefreshIdle() {
     }
 }
 
-void Application::EnterManualSleep() {
+int Application::LoadScheduleForUi(bool* all_done) {
+    if (all_done) *all_done = false;
+    if (!schedule_sync_is_configured() || !rawdraw_ui_manager_) {
+        return -1;
+    }
+
+    auto* manifest = static_cast<schedule_manifest_t*>(
+        heap_caps_calloc(1, sizeof(schedule_manifest_t), MALLOC_CAP_SPIRAM));
+    if (!manifest) {
+        ESP_LOGE(kTag, "Schedule manifest allocation failed");
+        return -1;
+    }
+
+    // Connection, manual retry and the periodic timer can all request a sync.
+    static std::mutex load_mutex;
+    std::unique_lock<std::mutex> load_lock(load_mutex, std::try_to_lock);
+    if (!load_lock.owns_lock()) {
+        free(manifest);
+        return -1;
+    }
+
+    const int result = schedule_sync_fetch_manifest(manifest);
+    const int task_count = result >= 0 ? manifest->task_count : -1;
+    if (all_done && task_count > 0 && !manifest->read_only) {
+        *all_done = manifest->current_task_index >= task_count;
+    }
+
+    auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+    auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
+    if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+    if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+        if (result >= 0) {
+            overview->SetManifest(*manifest);
+        } else {
+            overview->SetSyncFailed(true);
+        }
+    }
+    if (display_mutex) xSemaphoreGive(display_mutex);
+    if (result >= 0 && task_count > 0) {
+        PrefetchScheduleIllustrations();
+    }
+    if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+        rawdraw_ui_manager_->RequestActivePageRefresh();
+    }
+    if (result >= 0) {
+        if (task_count > 0) {
+            ESP_LOGI(kTag, "Schedule loaded: %d tasks for %s", task_count, manifest->date);
+            if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+                AnnouncCurrentTaskTts();
+            }
+        } else {
+            ESP_LOGI(kTag, "Schedule manifest contains no tasks");
+        }
+
+        const int refresh_secs = result == 1 && manifest->next_sync_seconds <= 0
+            ? kEmptyScheduleRetrySeconds : manifest->next_sync_seconds;
+        if (refresh_secs > 0) {
+            ArmScheduleRefreshTimer(refresh_secs);
+        }
+    }
+    free(manifest);
+    return task_count;
+}
+
+void Application::PrefetchScheduleIllustrations() {
+    if (!rawdraw_ui_manager_ || !schedule_sync_is_configured()) return;
+
+    auto* snapshot = static_cast<schedule_manifest_t*>(
+        heap_caps_calloc(1, sizeof(schedule_manifest_t), MALLOC_CAP_SPIRAM));
+    auto* temp_buf = static_cast<uint8_t*>(
+        heap_caps_calloc(1, SCHEDULE_ILLUS_LARGE_SIZE, MALLOC_CAP_SPIRAM));
+    if (!snapshot || !temp_buf) {
+        if (snapshot) free(snapshot);
+        if (temp_buf) free(temp_buf);
+        return;
+    }
+
+    bool large_loaded[SCHEDULE_MAX_TASKS] = {};
+    bool small_loaded[SCHEDULE_MAX_TASKS] = {};
+
+    auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+    auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
+    if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+    if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+        *snapshot = overview->GetManifest();
+        for (int i = 0; i < snapshot->task_count; ++i) {
+            large_loaded[i] = overview->HasLargeIllustration(i);
+            small_loaded[i] = overview->HasSmallIllustration(i);
+        }
+    }
+    if (display_mutex) xSemaphoreGive(display_mutex);
+
+    if (snapshot->task_count <= 0) {
+        free(snapshot);
+        free(temp_buf);
+        return;
+    }
+
+    auto fetch_one = [&](int idx, bool large) -> bool {
+        if (idx < 0 || idx >= snapshot->task_count) return false;
+        if (large ? large_loaded[idx] : small_loaded[idx]) return false;
+
+        const auto& task = snapshot->tasks[idx];
+        const char* illus_id = large ? task.illus_lg_id : task.illus_id;
+        const char* sha = large ? task.illus_lg_sha : task.illus_sha;
+        if (!illus_id[0] || (!sha[0] && !snapshot->read_only)) return false;
+
+        const int w = large ? SCHEDULE_ILLUS_LARGE_W : SCHEDULE_ILLUS_SMALL_W;
+        const int h = large ? SCHEDULE_ILLUS_LARGE_H : SCHEDULE_ILLUS_SMALL_H;
+        const size_t size = large ? SCHEDULE_ILLUS_LARGE_SIZE : SCHEDULE_ILLUS_SMALL_SIZE;
+
+        // Reuse an already-cached illustration with the same ID if present.
+        bool copied_from_cache = false;
+        for (int k = 0; k < snapshot->task_count; ++k) {
+            if (large ? !large_loaded[k] : !small_loaded[k]) continue;
+            const char* cached_id = large ? snapshot->tasks[k].illus_lg_id : snapshot->tasks[k].illus_id;
+            if (strcmp(cached_id, illus_id) != 0) continue;
+
+            if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+            if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+                const uint8_t* src = large ? overview->GetLargeIllustrationData(k)
+                                           : overview->GetSmallIllustrationData(k);
+                if (src) {
+                    memcpy(temp_buf, src, size);
+                    if (large) {
+                        overview->SetLargeIllustration(idx, illus_id, temp_buf, size);
+                    } else {
+                        overview->SetSmallIllustration(idx, illus_id, temp_buf, size);
+                    }
+                    copied_from_cache = true;
+                }
+            }
+            if (display_mutex) xSemaphoreGive(display_mutex);
+            if (copied_from_cache) {
+                if (large) large_loaded[idx] = true;
+                else small_loaded[idx] = true;
+                return true;
+            }
+        }
+
+        if (schedule_sync_fetch_illustration(illus_id, w, h, temp_buf, static_cast<int>(size)) != 0) {
+            return false;
+        }
+
+        if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+        if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+            if (large) {
+                overview->SetLargeIllustration(idx, illus_id, temp_buf, size);
+            } else {
+                overview->SetSmallIllustration(idx, illus_id, temp_buf, size);
+            }
+        }
+        if (display_mutex) xSemaphoreGive(display_mutex);
+
+        if (large) large_loaded[idx] = true;
+        else small_loaded[idx] = true;
+        return true;
+    };
+
+    const int cur = snapshot->current_task_index;
+    bool visible_updated = false;
+    if (cur >= 0 && cur < snapshot->task_count) {
+        visible_updated |= fetch_one(cur, true);
+    }
+    int upcoming_fetched = 0;
+    for (int i = cur + 1; i < snapshot->task_count && upcoming_fetched < 3; ++i) {
+        if (strcmp(snapshot->tasks[i].status, "done") == 0) continue;
+        visible_updated |= fetch_one(i, false);
+        ++upcoming_fetched;
+    }
+
+    if (visible_updated &&
+        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+        rawdraw_ui_manager_->RequestActivePageRefresh();
+    }
+
+    for (int i = 0; i < snapshot->task_count; ++i) {
+        fetch_one(i, true);
+        fetch_one(i, false);
+    }
+
+    free(snapshot);
+    free(temp_buf);
+}
+
+void Application::RequestScheduleSync(bool allow_all_done_sleep) {
+    if (allow_all_done_sleep) {
+        schedule_sync_allow_sleep_.store(true, std::memory_order_release);
+    }
+    if (!schedule_sync_is_configured() || !WifiManager::GetInstance().IsConnected() ||
+        schedule_sync_requested_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (xTaskCreate([](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            bool all_done = false;
+            const int task_count = app->LoadScheduleForUi(&all_done);
+            const bool sleep_if_done =
+                app->schedule_sync_allow_sleep_.exchange(false, std::memory_order_acq_rel);
+            app->schedule_sync_requested_.store(false, std::memory_order_release);
+            if (sleep_if_done && task_count > 0 && all_done && app->rawdraw_ui_manager_) {
+                ESP_LOGI(kTag, "All tasks done for today, requesting deep sleep");
+                app->schedule_all_done_sleep_.store(true, std::memory_order_release);
+            }
+            vTaskDelete(nullptr);
+        }, "schedule_sync", 8192, this, 3, nullptr) != pdPASS) {
+        schedule_sync_allow_sleep_.store(false, std::memory_order_release);
+        schedule_sync_requested_.store(false, std::memory_order_release);
+        ESP_LOGE(kTag, "Could not start schedule sync task");
+    }
+}
+
+void Application::AnnouncCurrentTaskTts() {
+    if (!tts_announcer_is_configured() || !rawdraw_ui_manager_) return;
+    auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer();
+    if (!overview) return;
+    char tts_text[128] = {};
+    auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+    auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
+    if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+    const auto& manifest = overview->GetManifest();
+    const int index = manifest.current_task_index;
+    static int last_announced_id = -1;
+    if (!manifest.read_only && index >= 0 && index < manifest.task_count &&
+        manifest.tasks[index].id != last_announced_id) {
+        last_announced_id = manifest.tasks[index].id;
+        snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
+                 manifest.child_name, manifest.tasks[index].name);
+    }
+    if (display_mutex) xSemaphoreGive(display_mutex);
+    if (tts_text[0]) tts_announce_async(tts_text);
+}
+
+void Application::ArmScheduleRefreshTimer(int seconds) {
+    if (seconds <= 0) return;
+
+    if (schedule_refresh_timer_ == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            ESP_LOGI(kTag, "Schedule refresh timer fired, requesting background sync");
+            app->RequestScheduleSync(true);
+        };
+        args.arg = this;
+        args.dispatch_method = ESP_TIMER_TASK;
+        args.name = "schedule_refresh";
+        ESP_ERROR_CHECK(esp_timer_create(&args, &schedule_refresh_timer_));
+    }
+    esp_timer_stop(schedule_refresh_timer_);
+    int64_t delay_us = static_cast<int64_t>(seconds) * 1000000LL;
+    ESP_LOGI(kTag, "Schedule refresh in %d seconds", seconds);
+    ESP_ERROR_CHECK(esp_timer_start_once(schedule_refresh_timer_, delay_us));
+}
+
+void Application::AdvanceScheduleTask() {
+    if (!schedule_sync_is_configured() || !WifiManager::GetInstance().IsConnected() ||
+        schedule_advance_requested_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (xTaskCreate([](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            ESP_LOGI(kTag, "Manual advance: calling NAS /advance");
+            if (schedule_sync_advance() != 0) {
+                ESP_LOGW(kTag, "Advance request failed");
+            } else {
+                app->LoadScheduleForUi();
+            }
+            app->schedule_advance_requested_.store(false, std::memory_order_release);
+            vTaskDelete(nullptr);
+        }, "schedule_adv", 8192, this, 3, nullptr) != pdPASS) {
+        schedule_advance_requested_.store(false, std::memory_order_release);
+        ESP_LOGE(kTag, "Could not start schedule advance task");
+    }
+}
+
+void Application::EnterManualSleep(int override_wake_sec) {
     ESP_LOGI(kTag, "Entering deep sleep; stopping local services and WiFi");
     ink::WeatherSpeaker::GetInstance().Stop();
     if (rawdraw_ui_manager_) {
@@ -1465,7 +1858,13 @@ void Application::EnterManualSleep() {
     }
     esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
     uint32_t programmed_s = 0;
-    const uint32_t wall_s = ArmTimerWakeup(&programmed_s);
+    uint32_t wall_s = ArmTimerWakeup(&programmed_s);
+    if (override_wake_sec > 0 &&
+        (wall_s == 0 || static_cast<uint32_t>(override_wake_sec) < wall_s)) {
+        wall_s = static_cast<uint32_t>(override_wake_sec);
+        programmed_s = wall_s;
+        esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wall_s) * 1000000ULL);
+    }
     ink::PowerDiag::BeforeDeepSleep(wall_s, programmed_s);
     Board::GetInstance().PrepareForDeepSleep();
     esp_deep_sleep_start();
@@ -1475,6 +1874,17 @@ void Application::Run() {
     while (true) {
         if (rawdraw_ui_manager_) {
             rawdraw_ui_manager_->PumpClockRefresh();
+        }
+        if ((epaper_sleep_requested_.load(std::memory_order_acquire) ||
+             schedule_all_done_sleep_.load(std::memory_order_acquire)) &&
+            !IsBusyForSleep() && !IsSleepBlockedByPage()) {
+            const bool epaper_sleep =
+                epaper_sleep_requested_.exchange(false, std::memory_order_acq_rel);
+            schedule_all_done_sleep_.store(false, std::memory_order_release);
+            const int wake_sec = epaper_sleep
+                ? epaper_sleep_seconds_.exchange(0, std::memory_order_acq_rel)
+                : 0;
+            EnterManualSleep(wake_sec);
         }
         CheckWakeLink();
         CheckDailyBroadcast();

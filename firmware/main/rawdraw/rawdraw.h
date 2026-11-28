@@ -383,6 +383,30 @@ int MeasureTextHeight(const lv_font_t* font);
 Rect MeasureTextBounds(const char* text, const lv_font_t* font, int max_width = 0);
 
 // ============================================================
+// Bitmap Operations
+// ============================================================
+
+/**
+ * @brief Blit a 2bpp BWRY bitmap onto the framebuffer
+ *
+ * Copies pixels from a 2bpp packed bitmap into the framebuffer at (dst_x, dst_y).
+ * Out-of-bounds pixels are silently clipped. The bitmap uses the same 2bpp packing
+ * as the framebuffer: 4 pixels per byte, MSB-first (bits 7-6 = pixel 0).
+ *
+ * @param fb      Destination framebuffer (2bpp)
+ * @param fb_width  Framebuffer width in pixels
+ * @param fb_height Framebuffer height in pixels
+ * @param dst_x   Destination X position (top-left corner)
+ * @param dst_y   Destination Y position (top-left corner)
+ * @param bitmap  Source 2bpp bitmap data
+ * @param bmp_width  Bitmap width in pixels
+ * @param bmp_height Bitmap height in pixels
+ */
+void DrawBitmap2bpp(uint8_t* fb, int fb_width, int fb_height,
+                    int dst_x, int dst_y,
+                    const uint8_t* bitmap, int bmp_width, int bmp_height);
+
+// ============================================================
 // Region Operations
 // ============================================================
 

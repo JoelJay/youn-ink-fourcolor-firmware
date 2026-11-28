@@ -33,6 +33,10 @@
 #include "ui/renderers/rawdraw/ink_calendar_renderer.h"
 #include "ui/renderers/rawdraw/ap_transfer_renderer.h"
 #include "ui/renderers/rawdraw/ap_transfer_server.h"
+#include "ui/renderers/rawdraw/schedule_overview_renderer.h"
+#include "ui/renderers/rawdraw/schedule_detail_renderer.h"
+#include "ui/renderers/rawdraw/schedule_summary_renderer.h"
+#include "ui/renderers/rawdraw/home_renderer.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/theme.h"
 #include "rawdraw/style.h"
@@ -78,6 +82,10 @@ enum class RawDrawPageId {
     FontDebug = 15,
     FontMetrics = 16,
     APTransfer = 17,
+    ScheduleOverview = 18,
+    ScheduleDetail = 19,
+    ScheduleSummary = 20,
+    Home = 21,
     Count,
 };
 
@@ -370,6 +378,12 @@ public:
     rawdraw::FontDebugRenderer* GetFontDebugRenderer() { return font_debug_renderer_.get(); }
     rawdraw::FontMetricsRenderer* GetFontMetricsRenderer() { return font_metrics_renderer_.get(); }
     rawdraw::ApTransferRenderer* GetApTransferRenderer() { return ap_transfer_renderer_.get(); }
+    rawdraw::ScheduleOverviewRenderer* GetScheduleOverviewRenderer() { EnsureScheduleRenderers(); return schedule_overview_renderer_.get(); }
+    rawdraw::ScheduleDetailRenderer* GetScheduleDetailRenderer() { EnsureScheduleRenderers(); return schedule_detail_renderer_.get(); }
+    rawdraw::ScheduleSummaryRenderer* GetScheduleSummaryRenderer() { EnsureScheduleRenderers(); return schedule_summary_renderer_.get(); }
+    rawdraw::HomeRenderer* GetHomeRenderer() { return home_renderer_.get(); }
+    void EnsureScheduleRenderers();
+    bool HasScheduleTasks(bool require_editable = false);
 
     // ============================================================
     // Display dimensions
@@ -460,8 +474,8 @@ private:
     int width_ = 400;
     int height_ = 300;
 
-    // Current page
-    RawDrawPageId current_page_ = RawDrawPageId::Gallery;
+    // Current page (boot lands on the home launcher)
+    RawDrawPageId current_page_ = RawDrawPageId::Home;
     bool skip_initial_refresh_ = false;
 
     // Status bar
@@ -489,6 +503,11 @@ private:
     std::unique_ptr<rawdraw::FontMetricsRenderer> font_metrics_renderer_;
     std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;
     std::unique_ptr<rawdraw::ApTransferServer> ap_transfer_server_;
+    std::unique_ptr<rawdraw::ScheduleOverviewRenderer> schedule_overview_renderer_;
+    std::once_flag schedule_renderers_once_;
+    std::unique_ptr<rawdraw::ScheduleDetailRenderer> schedule_detail_renderer_;
+    std::unique_ptr<rawdraw::ScheduleSummaryRenderer> schedule_summary_renderer_;
+    std::unique_ptr<rawdraw::HomeRenderer> home_renderer_;
 
     // Refresh callback (provided by CustomLcdDisplay)
     RefreshCallback refresh_cb_;
@@ -554,7 +573,8 @@ private:
     void RedrawQuickSwitchOnly(uint8_t* fb);
     void RefreshRect(const rawdraw::Rect& rect, bool urgent = false);
     void ApplyRefreshWaveform();
-    static const std::array<QuickSwitchItem, 4>& GetQuickSwitchItems();
+    static const std::array<QuickSwitchItem, 6>& GetQuickSwitchItems();
+    void RunHomeAction(rawdraw::HomeAction action);
     void MarkAllRenderersFullRefresh();
 };
 

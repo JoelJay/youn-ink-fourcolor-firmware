@@ -561,6 +561,34 @@ Rect MeasureTextBounds(const char* text, const lv_font_t* font, int max_width) {
 }
 
 // ============================================================
+// Bitmap Operations
+// ============================================================
+
+void DrawBitmap2bpp(uint8_t* fb, int fb_width, int fb_height,
+                    int dst_x, int dst_y,
+                    const uint8_t* bitmap, int bmp_width, int bmp_height) {
+    if (!fb || !bitmap || bmp_width <= 0 || bmp_height <= 0) return;
+
+    const int bmp_bytes_per_row = (bmp_width * 2 + 7) >> 3;
+
+    const int src_y_start = (dst_y < 0) ? -dst_y : 0;
+    const int src_x_start = (dst_x < 0) ? -dst_x : 0;
+    const int y_end = std::min(bmp_height, fb_height - dst_y);
+    const int x_end = std::min(bmp_width, fb_width - dst_x);
+
+    for (int sy = src_y_start; sy < y_end; sy++) {
+        const int dy = dst_y + sy;
+        const uint8_t* row = bitmap + sy * bmp_bytes_per_row;
+        for (int sx = src_x_start; sx < x_end; sx++) {
+            const int byte_idx = sx >> 2;
+            const int shift = 6 - ((sx & 0x03) * 2);
+            Color c = static_cast<Color>((row[byte_idx] >> shift) & 0x03);
+            set_pixel_2bpp(fb, fb_width, dst_x + sx, dy, c);
+        }
+    }
+}
+
+// ============================================================
 // Region Operations
 // ============================================================
 

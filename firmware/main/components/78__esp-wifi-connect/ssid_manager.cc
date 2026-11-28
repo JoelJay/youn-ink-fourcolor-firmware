@@ -2,12 +2,34 @@
 #include "wifi_manager.h"
 
 #include <algorithm>
+#include <utility>
 #include <esp_log.h>
 #include <nvs_flash.h>
 
 #define TAG "SsidManager"
 #define NVS_NAMESPACE "wifi"
 #define MAX_WIFI_SSID_COUNT 10
+
+namespace {
+
+std::string IndexedKey(const char* base, int index) {
+    return index == 0 ? std::string(base) : std::string(base) + std::to_string(index);
+}
+
+bool ReadNvsString(nvs_handle_t nvs, const std::string& key, std::string* value) {
+    size_t length = 0;
+    if (nvs_get_str(nvs, key.c_str(), nullptr, &length) != ESP_OK || length == 0) {
+        return false;
+    }
+    std::vector<char> buffer(length);
+    if (nvs_get_str(nvs, key.c_str(), buffer.data(), &length) != ESP_OK) {
+        return false;
+    }
+    *value = buffer.data();
+    return true;
+}
+
+}  // namespace
 
 SsidManager::SsidManager() {
     LoadFromNvs();
@@ -26,33 +48,29 @@ void SsidManager::Clear() {
 void SsidManager::LoadFromNvs() {
     ssid_list_.clear();
 
-    // Load ssid and password from NVS from namespace "wifi"
-    // ssid, ssid1, ssid2, ... ssid9
-    // password, password1, password2, ... password9
+    // Old entries only contain SSID/password; missing auth fields remain personal Wi-Fi.
     nvs_handle_t nvs_handle;
     auto ret = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs_handle);
     if (ret == ESP_OK) {
         for (int i = 0; i < MAX_WIFI_SSID_COUNT; i++) {
-            std::string ssid_key = "ssid";
-            if (i > 0) {
-                ssid_key += std::to_string(i);
-            }
-            std::string password_key = "password";
-            if (i > 0) {
-                password_key += std::to_string(i);
+            SsidItem item;
+            if (!ReadNvsString(nvs_handle, IndexedKey("ssid", i), &item.ssid) ||
+                !ReadNvsString(nvs_handle, IndexedKey("password", i), &item.password)) {
+                continue;
             }
 
-            char ssid[33];
-            char password[65];
-            size_t length = sizeof(ssid);
-            if (nvs_get_str(nvs_handle, ssid_key.c_str(), ssid, &length) != ESP_OK) {
+            uint8_t auth_type = static_cast<uint8_t>(WifiAuthType::Personal);
+            nvs_get_u8(nvs_handle, IndexedKey("auth", i).c_str(), &auth_type);
+            if (auth_type == static_cast<uint8_t>(WifiAuthType::EnterprisePeapMschapv2)) {
+                item.auth_type = WifiAuthType::EnterprisePeapMschapv2;
+                ReadNvsString(nvs_handle, IndexedKey("identity", i), &item.identity);
+                ReadNvsString(nvs_handle, IndexedKey("anonymous", i), &item.anonymous_identity);
+            }
+            if (item.IsEnterprise() && (item.identity.empty() || item.password.empty())) {
+                ESP_LOGW(TAG, "Ignoring incomplete enterprise credentials for SSID %s", item.ssid.c_str());
                 continue;
             }
-            length = sizeof(password);
-            if (nvs_get_str(nvs_handle, password_key.c_str(), password, &length) != ESP_OK) {
-                continue;
-            }
-            ssid_list_.push_back({ssid, password});
+            ssid_list_.push_back(std::move(item));
         }
         nvs_close(nvs_handle);
     } else {
@@ -72,21 +90,30 @@ void SsidManager::SaveToNvs() {
     nvs_handle_t nvs_handle;
     ESP_ERROR_CHECK(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs_handle));
     for (int i = 0; i < MAX_WIFI_SSID_COUNT; i++) {
-        std::string ssid_key = "ssid";
-        if (i > 0) {
-            ssid_key += std::to_string(i);
-        }
-        std::string password_key = "password";
-        if (i > 0) {
-            password_key += std::to_string(i);
-        }
+        const std::string ssid_key = IndexedKey("ssid", i);
+        const std::string password_key = IndexedKey("password", i);
+        const std::string auth_key = IndexedKey("auth", i);
+        const std::string identity_key = IndexedKey("identity", i);
+        const std::string anonymous_key = IndexedKey("anonymous", i);
 
         if (i < ssid_list_.size()) {
-            nvs_set_str(nvs_handle, ssid_key.c_str(), ssid_list_[i].ssid.c_str());
-            nvs_set_str(nvs_handle, password_key.c_str(), ssid_list_[i].password.c_str());
+            const auto& item = ssid_list_[i];
+            nvs_set_str(nvs_handle, ssid_key.c_str(), item.ssid.c_str());
+            nvs_set_str(nvs_handle, password_key.c_str(), item.password.c_str());
+            nvs_set_u8(nvs_handle, auth_key.c_str(), static_cast<uint8_t>(item.auth_type));
+            if (item.IsEnterprise()) {
+                nvs_set_str(nvs_handle, identity_key.c_str(), item.identity.c_str());
+                nvs_set_str(nvs_handle, anonymous_key.c_str(), item.anonymous_identity.c_str());
+            } else {
+                nvs_erase_key(nvs_handle, identity_key.c_str());
+                nvs_erase_key(nvs_handle, anonymous_key.c_str());
+            }
         } else {
             nvs_erase_key(nvs_handle, ssid_key.c_str());
             nvs_erase_key(nvs_handle, password_key.c_str());
+            nvs_erase_key(nvs_handle, auth_key.c_str());
+            nvs_erase_key(nvs_handle, identity_key.c_str());
+            nvs_erase_key(nvs_handle, anonymous_key.c_str());
         }
     }
     nvs_commit(nvs_handle);
@@ -94,12 +121,18 @@ void SsidManager::SaveToNvs() {
 }
 
 void SsidManager::AddSsid(const std::string& ssid, const std::string& password) {
+    AddSsid({ssid, password});
+}
+
+void SsidManager::AddSsid(const SsidItem& new_item) {
     for (auto& item : ssid_list_) {
-        ESP_LOGI(TAG, "compare [%s:%d] [%s:%d]", item.ssid.c_str(), item.ssid.size(), ssid.c_str(), ssid.size());
-        if (item.ssid == ssid) {
-            ESP_LOGW(TAG, "SSID %s already exists, overwrite it", ssid.c_str());
-            bool changed = item.password != password;
-            item.password = password;
+        if (item.ssid == new_item.ssid) {
+            ESP_LOGW(TAG, "SSID %s already exists, overwrite it", new_item.ssid.c_str());
+            bool changed = item.password != new_item.password ||
+                item.auth_type != new_item.auth_type ||
+                item.identity != new_item.identity ||
+                item.anonymous_identity != new_item.anonymous_identity;
+            item = new_item;
             SaveToNvs();
             if (changed) {
                 WifiManager::GetInstance().ClearFastReconnectCache("ssid_changed");
@@ -114,7 +147,7 @@ void SsidManager::AddSsid(const std::string& ssid, const std::string& password) 
         ssid_list_.pop_back();
     }
     // Add the new ssid to the front of the list
-    ssid_list_.insert(ssid_list_.begin(), {ssid, password});
+    ssid_list_.insert(ssid_list_.begin(), new_item);
     SaveToNvs();
     WifiManager::GetInstance().ClearFastReconnectCache("ssid_changed");
     WifiManager::GetInstance().ClearIpFastCache("ssid_changed");

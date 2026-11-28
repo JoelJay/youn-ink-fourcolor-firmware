@@ -69,7 +69,15 @@ set(SOURCES
     "common/weather_speaker.cc"
     "common/weather_prefs.cc"
     "common/power_diag.cc"
+    "common/epaper_sync_client.cc"
+    "common/schedule_sync_client.cc"
+    "common/tts_announcer.cc"
+    "common/voice_command.cc"
     "ui/widgets/status_bar.cc"
+    "ui/renderers/rawdraw/home_renderer.cc"
+    "ui/renderers/rawdraw/schedule_overview_renderer.cc"
+    "ui/renderers/rawdraw/schedule_detail_renderer.cc"
+    "ui/renderers/rawdraw/schedule_summary_renderer.cc"
     "ui/renderers/rawdraw/ebook_renderer.cc"
     "ui/renderers/rawdraw/chat_renderer.cc"
     "ui/renderers/rawdraw/settings_renderer.cc"
@@ -193,4 +201,5 @@ target_compile_definitions(
     BUILTIN_TEXT_FONT=SourceHanSansSC_Regular_slim
     BUILTIN_ICON_FONT=font_zectrix_16_1
     PROJECT_VER=\"6.6.3.1\"  # F5: Make version available to renderer code
+    CONFIG_SCHEDULE_DEFAULT_NAS_URL=\"http://192.168.31.213:8787\"
 )

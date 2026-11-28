@@ -60,6 +60,11 @@ public:
     void OnBootClick();
     void OnBootDoubleClick();
     void OnBootLongPress();
+    void AdvanceScheduleTask();
+    int LoadScheduleForUi(bool* all_done = nullptr);
+    void RequestScheduleSync(bool allow_all_done_sleep = false);
+    void AnnouncCurrentTaskTts();
+    void EnterWifiConfigMode();
 
 private:
     Application();
@@ -67,8 +72,15 @@ private:
 
     std::atomic<DeviceState> state_{kDeviceStateUnknown};
     std::atomic<bool> wifi_connected_{false};
+    std::atomic<bool> schedule_sync_requested_{false};
+    std::atomic<bool> schedule_sync_allow_sleep_{false};
+    std::atomic<bool> schedule_all_done_sleep_{false};
+    std::atomic<bool> schedule_advance_requested_{false};
+    std::atomic<bool> epaper_sleep_requested_{false};
+    std::atomic<int> epaper_sleep_seconds_{0};
     AudioService audio_service_;
     std::unique_ptr<ui::RawDrawUiManager> rawdraw_ui_manager_;
+    esp_timer_handle_t schedule_refresh_timer_ = nullptr;
     std::atomic<int64_t> last_activity_us_{0};
 
     // Weather announcements
@@ -141,9 +153,10 @@ private:
     bool IsSleepBlockedByPage() const;
     bool IsBusyForSleep();
     void WaitForDisplayRefreshIdle();
-    void EnterManualSleep();
+    void EnterManualSleep(int override_wake_sec = 0);
+    void ArmScheduleRefreshTimer(int seconds);
+    void PrefetchScheduleIllustrations();
     void NoteButtonActivity();
-    void EnterWifiConfigMode();
 };
 
 #endif  // _APPLICATION_H_
