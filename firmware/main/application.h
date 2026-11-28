@@ -49,7 +49,7 @@ public:
     void OnBootLongPress();
     void AdvanceScheduleTask();
     int LoadScheduleForUi(bool* all_done = nullptr);
-    void RequestScheduleSync();
+    void RequestScheduleSync(bool allow_all_done_sleep = false);
     void AnnouncCurrentTaskTts();
     void EnterWifiConfigMode();
 
@@ -60,6 +60,8 @@ private:
     std::atomic<DeviceState> state_{kDeviceStateUnknown};
     std::atomic<bool> wifi_connected_{false};
     std::atomic<bool> schedule_sync_requested_{false};
+    std::atomic<bool> schedule_sync_allow_sleep_{false};
+    std::atomic<bool> schedule_advance_requested_{false};
     AudioService audio_service_;
     std::unique_ptr<ui::RawDrawUiManager> rawdraw_ui_manager_;
     esp_timer_handle_t sleep_timer_ = nullptr;
@@ -69,6 +71,7 @@ private:
     void EnterScheduledSleep();
     void EnterManualSleep();
     void ArmScheduleRefreshTimer(int seconds);
+    void PrefetchScheduleIllustrations();
     void NoteButtonActivity();
 };
 

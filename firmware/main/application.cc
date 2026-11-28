@@ -703,6 +703,9 @@ int Application::LoadScheduleForUi(bool* all_done) {
         }
     }
     if (display_mutex) xSemaphoreGive(display_mutex);
+    if (result >= 0 && task_count > 0) {
+        PrefetchScheduleIllustrations();
+    }
     if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
         rawdraw_ui_manager_->RequestActivePageRefresh();
     }
@@ -727,17 +730,152 @@ int Application::LoadScheduleForUi(bool* all_done) {
     return task_count;
 }
 
-void Application::RequestScheduleSync() {
+void Application::PrefetchScheduleIllustrations() {
+    if (!rawdraw_ui_manager_ || !schedule_sync_is_configured()) return;
+
+    auto* snapshot = static_cast<schedule_manifest_t*>(
+        heap_caps_calloc(1, sizeof(schedule_manifest_t), MALLOC_CAP_SPIRAM));
+    auto* temp_buf = static_cast<uint8_t*>(
+        heap_caps_calloc(1, SCHEDULE_ILLUS_LARGE_SIZE, MALLOC_CAP_SPIRAM));
+    if (!snapshot || !temp_buf) {
+        if (snapshot) free(snapshot);
+        if (temp_buf) free(temp_buf);
+        return;
+    }
+
+    bool large_loaded[SCHEDULE_MAX_TASKS] = {};
+    bool small_loaded[SCHEDULE_MAX_TASKS] = {};
+
+    auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+    auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
+    if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+    if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+        *snapshot = overview->GetManifest();
+        for (int i = 0; i < snapshot->task_count; ++i) {
+            large_loaded[i] = overview->HasLargeIllustration(i);
+            small_loaded[i] = overview->HasSmallIllustration(i);
+        }
+    }
+    if (display_mutex) xSemaphoreGive(display_mutex);
+
+    if (snapshot->task_count <= 0) {
+        free(snapshot);
+        free(temp_buf);
+        return;
+    }
+
+    auto fetch_one = [&](int idx, bool large) -> bool {
+        if (idx < 0 || idx >= snapshot->task_count) return false;
+        if (large ? large_loaded[idx] : small_loaded[idx]) return false;
+
+        const auto& task = snapshot->tasks[idx];
+        const char* illus_id = large ? task.illus_lg_id : task.illus_id;
+        const char* sha = large ? task.illus_lg_sha : task.illus_sha;
+        if (!illus_id[0] || (!sha[0] && !snapshot->read_only)) return false;
+
+        const int w = large ? SCHEDULE_ILLUS_LARGE_W : SCHEDULE_ILLUS_SMALL_W;
+        const int h = large ? SCHEDULE_ILLUS_LARGE_H : SCHEDULE_ILLUS_SMALL_H;
+        const size_t size = large ? SCHEDULE_ILLUS_LARGE_SIZE : SCHEDULE_ILLUS_SMALL_SIZE;
+
+        // Reuse an already-cached illustration with the same ID if present.
+        bool copied_from_cache = false;
+        for (int k = 0; k < snapshot->task_count; ++k) {
+            if (large ? !large_loaded[k] : !small_loaded[k]) continue;
+            const char* cached_id = large ? snapshot->tasks[k].illus_lg_id : snapshot->tasks[k].illus_id;
+            if (strcmp(cached_id, illus_id) != 0) continue;
+
+            if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+            if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+                const uint8_t* src = large ? overview->GetLargeIllustrationData(k)
+                                           : overview->GetSmallIllustrationData(k);
+                if (src) {
+                    memcpy(temp_buf, src, size);
+                    if (large) {
+                        overview->SetLargeIllustration(idx, illus_id, temp_buf, size);
+                    } else {
+                        overview->SetSmallIllustration(idx, illus_id, temp_buf, size);
+                    }
+                    copied_from_cache = true;
+                }
+            }
+            if (display_mutex) xSemaphoreGive(display_mutex);
+            if (copied_from_cache) {
+                if (large) large_loaded[idx] = true;
+                else small_loaded[idx] = true;
+                return true;
+            }
+        }
+
+        if (schedule_sync_fetch_illustration(illus_id, w, h, temp_buf, static_cast<int>(size)) != 0) {
+            return false;
+        }
+
+        if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
+        if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
+            if (large) {
+                overview->SetLargeIllustration(idx, illus_id, temp_buf, size);
+            } else {
+                overview->SetSmallIllustration(idx, illus_id, temp_buf, size);
+            }
+        }
+        if (display_mutex) xSemaphoreGive(display_mutex);
+
+        if (large) large_loaded[idx] = true;
+        else small_loaded[idx] = true;
+        return true;
+    };
+
+    const int cur = snapshot->current_task_index;
+    bool visible_updated = false;
+    if (cur >= 0 && cur < snapshot->task_count) {
+        visible_updated |= fetch_one(cur, true);
+    }
+    int upcoming_fetched = 0;
+    for (int i = cur + 1; i < snapshot->task_count && upcoming_fetched < 3; ++i) {
+        if (strcmp(snapshot->tasks[i].status, "done") == 0) continue;
+        visible_updated |= fetch_one(i, false);
+        ++upcoming_fetched;
+    }
+
+    if (visible_updated &&
+        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+        rawdraw_ui_manager_->RequestActivePageRefresh();
+    }
+
+    for (int i = 0; i < snapshot->task_count; ++i) {
+        fetch_one(i, true);
+        fetch_one(i, false);
+    }
+
+    free(snapshot);
+    free(temp_buf);
+}
+
+void Application::RequestScheduleSync(bool allow_all_done_sleep) {
+    if (allow_all_done_sleep) {
+        schedule_sync_allow_sleep_.store(true, std::memory_order_release);
+    }
     if (!schedule_sync_is_configured() || !WifiManager::GetInstance().IsConnected() ||
         schedule_sync_requested_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
     if (xTaskCreate([](void* arg) {
             auto* app = static_cast<Application*>(arg);
-            app->LoadScheduleForUi();
+            bool all_done = false;
+            const int task_count = app->LoadScheduleForUi(&all_done);
+            const bool sleep_if_done =
+                app->schedule_sync_allow_sleep_.exchange(false, std::memory_order_acq_rel);
             app->schedule_sync_requested_.store(false, std::memory_order_release);
+            if (sleep_if_done && task_count > 0 && all_done && app->rawdraw_ui_manager_) {
+                ESP_LOGI(kTag, "All tasks done for today, entering deep sleep");
+                esp_wifi_disconnect();
+                esp_wifi_stop();
+                esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
+                esp_deep_sleep_start();
+            }
             vTaskDelete(nullptr);
-        }, "schedule_sync", 6144, this, 3, nullptr) != pdPASS) {
+        }, "schedule_sync", 8192, this, 3, nullptr) != pdPASS) {
+        schedule_sync_allow_sleep_.store(false, std::memory_order_release);
         schedule_sync_requested_.store(false, std::memory_order_release);
         ESP_LOGE(kTag, "Could not start schedule sync task");
     }
@@ -771,21 +909,8 @@ void Application::ArmScheduleRefreshTimer(int seconds) {
         esp_timer_create_args_t args = {};
         args.callback = [](void* arg) {
             auto* app = static_cast<Application*>(arg);
-            ESP_LOGI(kTag, "Schedule refresh timer fired, re-fetching manifest");
-            bool all_done = false;
-            int task_count = app->LoadScheduleForUi(&all_done);
-            if (task_count > 0) {
-                if (app->rawdraw_ui_manager_) {
-                    if (all_done) {
-                        ESP_LOGI(kTag, "All tasks done for today, entering deep sleep");
-                        esp_wifi_disconnect();
-                        esp_wifi_stop();
-                        esp_sleep_enable_ext0_wakeup(
-                            static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
-                        esp_deep_sleep_start();
-                    }
-                }
-            }
+            ESP_LOGI(kTag, "Schedule refresh timer fired, requesting background sync");
+            app->RequestScheduleSync(true);
         };
         args.arg = this;
         args.dispatch_method = ESP_TIMER_TASK;
@@ -799,19 +924,24 @@ void Application::ArmScheduleRefreshTimer(int seconds) {
 }
 
 void Application::AdvanceScheduleTask() {
-    if (!schedule_sync_is_configured()) return;
-
-    ESP_LOGI(kTag, "Manual advance: calling NAS /advance");
-    if (schedule_sync_advance() != 0) {
-        ESP_LOGW(kTag, "Advance request failed");
+    if (!schedule_sync_is_configured() || !WifiManager::GetInstance().IsConnected() ||
+        schedule_advance_requested_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
-    if (LoadScheduleForUi() > 0) {
-        if (rawdraw_ui_manager_ &&
-            rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
-            rawdraw_ui_manager_->RequestActivePageRefresh();
-        }
+    if (xTaskCreate([](void* arg) {
+            auto* app = static_cast<Application*>(arg);
+            ESP_LOGI(kTag, "Manual advance: calling NAS /advance");
+            if (schedule_sync_advance() != 0) {
+                ESP_LOGW(kTag, "Advance request failed");
+            } else {
+                app->LoadScheduleForUi();
+            }
+            app->schedule_advance_requested_.store(false, std::memory_order_release);
+            vTaskDelete(nullptr);
+        }, "schedule_adv", 8192, this, 3, nullptr) != pdPASS) {
+        schedule_advance_requested_.store(false, std::memory_order_release);
+        ESP_LOGE(kTag, "Could not start schedule advance task");
     }
 }
 

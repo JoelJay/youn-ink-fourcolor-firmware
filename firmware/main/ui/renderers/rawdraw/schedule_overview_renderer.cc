@@ -46,21 +46,18 @@ int DoneCount(const schedule_manifest_t& manifest) {
 ScheduleOverviewRenderer::ScheduleOverviewRenderer() {
     illus_small_buf_ = static_cast<uint8_t*>(
         heap_caps_calloc(SCHEDULE_MAX_TASKS, SCHEDULE_ILLUS_SMALL_SIZE, MALLOC_CAP_SPIRAM));
-    illus_large_ = static_cast<uint8_t*>(
-        heap_caps_calloc(1, SCHEDULE_ILLUS_LARGE_SIZE, MALLOC_CAP_SPIRAM));
+    illus_large_buf_ = static_cast<uint8_t*>(
+        heap_caps_calloc(SCHEDULE_MAX_TASKS, SCHEDULE_ILLUS_LARGE_SIZE, MALLOC_CAP_SPIRAM));
 }
 
 ScheduleOverviewRenderer::~ScheduleOverviewRenderer() {
     if (illus_small_buf_) heap_caps_free(illus_small_buf_);
-    if (illus_large_) heap_caps_free(illus_large_);
+    if (illus_large_buf_) heap_caps_free(illus_large_buf_);
 }
 
 void ScheduleOverviewRenderer::Init(int width, int height) {
     width_ = width;
     height_ = height;
-    selected_upcoming_ = 0;
-    illus_large_loaded_ = false;
-    memset(illus_loaded_, 0, sizeof(illus_loaded_));
     needs_full_refresh_ = true;
 }
 
@@ -69,9 +66,45 @@ void ScheduleOverviewRenderer::SetManifest(const schedule_manifest_t& manifest) 
     has_manifest_ = true;
     sync_failed_ = false;
     selected_upcoming_ = 0;
-    illus_large_loaded_ = false;
+    memset(illus_large_loaded_, 0, sizeof(illus_large_loaded_));
     memset(illus_loaded_, 0, sizeof(illus_loaded_));
     needs_full_refresh_ = true;
+}
+
+bool ScheduleOverviewRenderer::HasLargeIllustration(int index) const {
+    return index >= 0 && index < manifest_.task_count &&
+           illus_large_buf_ != nullptr && illus_large_loaded_[index];
+}
+
+bool ScheduleOverviewRenderer::HasSmallIllustration(int index) const {
+    return index >= 0 && index < manifest_.task_count &&
+           illus_small_buf_ != nullptr && illus_loaded_[index];
+}
+
+const uint8_t* ScheduleOverviewRenderer::GetLargeIllustrationData(int index) const {
+    return HasLargeIllustration(index) ? IllusLarge(index) : nullptr;
+}
+
+const uint8_t* ScheduleOverviewRenderer::GetSmallIllustrationData(int index) const {
+    return HasSmallIllustration(index) ? IllusSmall(index) : nullptr;
+}
+
+void ScheduleOverviewRenderer::SetLargeIllustration(int index, const char* illus_id,
+                                                    const uint8_t* data, size_t size) {
+    if (!illus_large_buf_ || !illus_id || !data || size != SCHEDULE_ILLUS_LARGE_SIZE) return;
+    if (index < 0 || index >= manifest_.task_count) return;
+    if (strcmp(manifest_.tasks[index].illus_lg_id, illus_id) != 0) return;
+    memcpy(IllusLarge(index), data, size);
+    illus_large_loaded_[index] = true;
+}
+
+void ScheduleOverviewRenderer::SetSmallIllustration(int index, const char* illus_id,
+                                                    const uint8_t* data, size_t size) {
+    if (!illus_small_buf_ || !illus_id || !data || size != SCHEDULE_ILLUS_SMALL_SIZE) return;
+    if (index < 0 || index >= manifest_.task_count) return;
+    if (strcmp(manifest_.tasks[index].illus_id, illus_id) != 0) return;
+    memcpy(IllusSmall(index), data, size);
+    illus_loaded_[index] = true;
 }
 
 void ScheduleOverviewRenderer::Render(uint8_t* fb, int width, int height) {
@@ -101,18 +134,12 @@ void ScheduleOverviewRenderer::DrawMainCard(uint8_t* fb, int w, int h) {
 
     DrawRoundRect(fb, w, h, {kHeroX, kHeroY, kHeroW, kHeroH}, 10, YELLOW, BLACK, 2);
 
-    if (!illus_large_loaded_ && task.illus_lg_id[0] &&
-        (task.illus_lg_sha[0] || manifest_.read_only) && illus_large_) {
-        illus_large_loaded_ = schedule_sync_fetch_illustration(
-            task.illus_lg_id, SCHEDULE_ILLUS_LARGE_W, SCHEDULE_ILLUS_LARGE_H,
-            illus_large_, SCHEDULE_ILLUS_LARGE_SIZE) == 0;
-    }
     DrawRoundRect(fb, w, h,
                   {kHeroImageX - 2, kHeroImageY - 2,
                    SCHEDULE_ILLUS_LARGE_W + 4, SCHEDULE_ILLUS_LARGE_H + 4},
                   8, WHITE, BLACK, 1);
-    if (illus_large_loaded_) {
-        DrawBitmap2bpp(fb, w, h, kHeroImageX, kHeroImageY, illus_large_,
+    if (illus_large_buf_ && illus_large_loaded_[cur]) {
+        DrawBitmap2bpp(fb, w, h, kHeroImageX, kHeroImageY, IllusLarge(cur),
                        SCHEDULE_ILLUS_LARGE_W, SCHEDULE_ILLUS_LARGE_H);
     } else {
         DrawCenteredText(fb, w, h, kHeroImageX, kHeroImageY,
@@ -169,13 +196,7 @@ void ScheduleOverviewRenderer::DrawUpcomingSection(uint8_t* fb, int w, int h) {
         DrawRoundRect(fb, w, h, {x, kUpcomingY, kUpcomingW, kUpcomingH}, 7,
                       WHITE, selected ? RED : BLACK, selected ? 2 : 1);
 
-        if (!illus_loaded_[i] && task.illus_id[0] &&
-            (task.illus_sha[0] || manifest_.read_only) && illus_small_buf_) {
-            illus_loaded_[i] = schedule_sync_fetch_illustration(
-                task.illus_id, SCHEDULE_ILLUS_SMALL_W, SCHEDULE_ILLUS_SMALL_H,
-                IllusSmall(i), SCHEDULE_ILLUS_SMALL_SIZE) == 0;
-        }
-        if (illus_loaded_[i]) {
+        if (illus_small_buf_ && illus_loaded_[i]) {
             const int image_x = x + (kUpcomingW - SCHEDULE_ILLUS_SMALL_W) / 2;
             DrawBitmap2bpp(fb, w, h, image_x, kUpcomingY + 2, IllusSmall(i),
                            SCHEDULE_ILLUS_SMALL_W, SCHEDULE_ILLUS_SMALL_H);
@@ -219,7 +240,6 @@ bool ScheduleOverviewRenderer::HandleInput(const ButtonEvent& event) {
         if (event.type == ButtonEvent::kDownClick) ++next;
         if (next < 0 || next >= manifest_.task_count || next == manifest_.current_task_index) return false;
         manifest_.current_task_index = next;
-        illus_large_loaded_ = false;
         needs_full_refresh_ = true;
         return true;
     }
