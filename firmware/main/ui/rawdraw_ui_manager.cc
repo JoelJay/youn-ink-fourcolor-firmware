@@ -448,14 +448,15 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb) {
             std::lock_guard<std::mutex> lock(ui_state_mutex_);
             status_bar_data_.page_title = GetPageTitle(current_page_);
         }
-        // Lock for thread safety
-        auto* mutex = lcd_->GetMutex();
-        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
-
-        rawdraw::Clear(fb, width_, height_);
-        RenderAll(fb, width_, height_);
-
-        if (mutex) xSemaphoreGive(mutex);
+        // The display driver also samples the framebuffer without requests.
+        // Keep the old schedule visible until its first NAS response on wake.
+        if (!skip_initial_refresh_ || current_page_ != RawDrawPageId::ScheduleOverview) {
+            auto* mutex = lcd_->GetMutex();
+            if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+            rawdraw::Clear(fb, width_, height_);
+            RenderAll(fb, width_, height_);
+            if (mutex) xSemaphoreGive(mutex);
+        }
 
         if (skip_initial_refresh_) {
             ESP_LOGI(kTag, "Initial panel refresh skipped");
@@ -866,6 +867,32 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     if (sleep_teardown_.load(std::memory_order_acquire)) {
         return true;
     }
+    if (current_page_ == RawDrawPageId::Home && !quick_switch_open_ && home_renderer_ &&
+        (event.type == rawdraw::ButtonEvent::kUpClick ||
+         event.type == rawdraw::ButtonEvent::kDownClick)) {
+        // Keep accepting selection changes while the previous frame is on the panel.
+        // The UI pump coalesces them into one redraw once the panel is idle.
+        std::lock_guard<std::mutex> lock(home_nav_mutex_);
+        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
+        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+        const bool changed = home_renderer_->HandleInput(event);
+        if (mutex) xSemaphoreGive(mutex);
+        if (changed) RequestActivePageRefresh();
+        return true;
+    }
+    if (current_page_ == RawDrawPageId::ScheduleOverview && !quick_switch_open_ &&
+        (event.type == rawdraw::ButtonEvent::kUpClick ||
+         event.type == rawdraw::ButtonEvent::kDownClick)) {
+        // Apply navigation during a full refresh; the UI pump draws the latest
+        // selection once the panel is idle.
+        auto* overview = GetScheduleOverviewRenderer();
+        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
+        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+        const bool changed = overview->HandleInput(event);
+        if (mutex) xSemaphoreGive(mutex);
+        if (changed) RequestActivePageRefresh();
+        return true;
+    }
     const bool navigation_click = IsNavigationClick(event);
     const bool settings_nav = IsSettingsNavQueueClick(event);
     const bool replaying = settings_nav_dispatching_.load(std::memory_order_acquire);
@@ -1003,7 +1030,17 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     // Home launcher: BOOT enters the selected app
     if (current_page_ == RawDrawPageId::Home && event.type == rawdraw::ButtonEvent::kBootClick) {
         if (home_renderer_) {
-            RunHomeAction(home_renderer_->GetSelectedAction());
+            rawdraw::HomeAction action;
+            {
+                std::lock_guard<std::mutex> lock(home_nav_mutex_);
+                // Do not launch a pending selection that is not visible yet.
+                if (active_page_refresh_pending_.load(std::memory_order_acquire) ||
+                    IsDisplayRefreshPending()) {
+                    return true;
+                }
+                action = home_renderer_->GetSelectedAction();
+            }
+            RunHomeAction(action);
         }
         return true;
     }
@@ -1036,17 +1073,7 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return false;
     }
 
-    // Route event to active page renderer (hold LCD mutex for schedule overview
-    // since background sync/prefetch updates its manifest under display_mutex).
-    bool handled;
-    if (current_page_ == RawDrawPageId::ScheduleOverview) {
-        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
-        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
-        handled = renderer->HandleInput(event);
-        if (mutex) xSemaphoreGive(mutex);
-    } else {
-        handled = renderer->HandleInput(event);
-    }
+    const bool handled = renderer->HandleInput(event);
 
     if (handled) {
         if (navigation_click) {
@@ -1083,7 +1110,7 @@ void RawDrawUiManager::RunHomeAction(rawdraw::HomeAction action) {
         case rawdraw::HomeAction::OpenSchedule:
             ESP_LOGI(kTag, "Home: open schedule overview");
             SwitchPage(RawDrawPageId::ScheduleOverview);
-            Application::GetInstance().AnnouncCurrentTaskTts();
+            Application::GetInstance().AnnouncCurrentTaskTts(true);
             if (!HasScheduleTasks()) {
                 Application::GetInstance().RequestScheduleSync();
             }
@@ -1821,6 +1848,10 @@ void RawDrawUiManager::PumpClockRefresh() {
         }
     }
 
+    // On Home, keep confirmation out of the gap between consuming the
+    // pending selection and submitting the frame to the display driver.
+    std::unique_lock<std::mutex> home_nav_lock(home_nav_mutex_, std::defer_lock);
+    if (current_page_ == RawDrawPageId::Home) home_nav_lock.lock();
     const bool page_pending = active_page_refresh_pending_.exchange(false, std::memory_order_acq_rel);
     const bool transient_pending = transient_refresh_pending_.exchange(false, std::memory_order_acq_rel);
     const bool slideshow_pending = gallery_slideshow_pending_.exchange(false, std::memory_order_acq_rel);
@@ -1845,6 +1876,7 @@ void RawDrawUiManager::PumpClockRefresh() {
     if (page_pending || transient_pending) {
         RefreshActivePage(false);
     }
+    if (home_nav_lock.owns_lock()) home_nav_lock.unlock();
 
     if (!kEnableMinuteClockRefresh) {
         clock_refresh_pending_.store(false, std::memory_order_release);

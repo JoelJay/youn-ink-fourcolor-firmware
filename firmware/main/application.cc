@@ -76,6 +76,7 @@ enum TimerWakeReason : int {
     kTimerWakeBroadcast = 1,
     kTimerWakeRefresh = 2,
     kTimerWakeCalendar = 3,
+    kTimerWakeSchedule = 4,
 };
 RTC_DATA_ATTR int s_timer_wake_reason = kTimerWakeNone;
 // Page shown when the device went to sleep. Settings, weather, and calendar are
@@ -304,7 +305,10 @@ void Application::Initialize() {
                             (esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0;
     woke_for_refresh_ = timer_wake && s_timer_wake_reason == kTimerWakeRefresh;
     woke_for_calendar_ = timer_wake && s_timer_wake_reason == kTimerWakeCalendar;
-    woke_for_broadcast_ = timer_wake && !woke_for_refresh_ && !woke_for_calendar_;
+    const bool woke_for_schedule = timer_wake && s_timer_wake_reason == kTimerWakeSchedule;
+    schedule_wake_waiting_.store(woke_for_schedule, std::memory_order_release);
+    if (woke_for_schedule) ESP_LOGI(kTag, "Timer wake to sync children's schedule");
+    woke_for_broadcast_ = timer_wake && !woke_for_refresh_ && !woke_for_calendar_ && !woke_for_schedule;
     s_timer_wake_reason = kTimerWakeNone;
 
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
@@ -332,7 +336,8 @@ void Application::Initialize() {
     const bool button_wake = from_deep_sleep && !timer_wake;
     defer_wake_refresh_ = button_wake;
     // Keep the previous e-paper image until Wi-Fi connects or the connect wait ends.
-    rawdraw_ui_manager_->SetSkipInitialRefresh(woke_for_refresh_ || woke_for_broadcast_ || button_wake);
+    rawdraw_ui_manager_->SetSkipInitialRefresh(woke_for_refresh_ || woke_for_broadcast_ ||
+                                              woke_for_schedule || button_wake);
     if (from_deep_sleep &&
         (quick_switch_was_open ||
          rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings)) {
@@ -1146,7 +1151,10 @@ void Application::CheckWakeLink() {
 uint32_t Application::ArmTimerWakeup(uint32_t* programmed_s) {
     if (programmed_s) *programmed_s = 0;
     s_timer_wake_reason = kTimerWakeNone;
-    if (!ink::QWeatherClient::IsClockValid()) return 0;
+    const auto page = rawdraw_ui_manager_ ? rawdraw_ui_manager_->GetCurrentPage()
+                                          : ui::RawDrawPageId::Gallery;
+    const bool clock_valid = ink::QWeatherClient::IsClockValid();
+    if (!clock_valid && page != ui::RawDrawPageId::ScheduleOverview) return 0;
     const time_t now = time(nullptr);
     struct tm local_tm = {};
     localtime_r(&now, &local_tm);
@@ -1154,7 +1162,7 @@ uint32_t Application::ArmTimerWakeup(uint32_t* programmed_s) {
 
     int broadcast_wake = -1;
     const int target = ink::GetBroadcastMinute();
-    if (target != ink::kBroadcastOff) {
+    if (clock_valid && target != ink::kBroadcastOff) {
         const int seconds = ink::SecondsUntilMinuteOfDay(local_tm.tm_hour, local_tm.tm_min,
                                                         local_tm.tm_sec, target);
         // A 20 s lead lets CheckDailyBroadcast() wait or sleep again for the remainder.
@@ -1162,10 +1170,7 @@ uint32_t Application::ArmTimerWakeup(uint32_t* programmed_s) {
         if (broadcast_wake < 1) broadcast_wake = 1;
     }
 
-    // Page-specific wake: weather and calendar step toward :00/:30 or hour marks;
-    // other pages only keep the announcement.
-    const auto page = rawdraw_ui_manager_ ? rawdraw_ui_manager_->GetCurrentPage()
-                                          : ui::RawDrawPageId::Gallery;
+    // Weather, calendar and schedule pages have their own wake deadlines.
     int page_wake = -1;
     int page_reason = kTimerWakeNone;
     if (page == ui::RawDrawPageId::Weather) {
@@ -1183,6 +1188,13 @@ uint32_t Application::ArmTimerWakeup(uint32_t* programmed_s) {
         page_wake = (stepped > 0 && stepped <= to_midnight) ? stepped : to_midnight;
         if (page_wake < 60) page_wake = 60;
         page_reason = kTimerWakeCalendar;
+    } else if (page == ui::RawDrawPageId::ScheduleOverview && schedule_sync_is_configured()) {
+        const int64_t deadline = schedule_refresh_at_us_.load(std::memory_order_acquire);
+        const int64_t remaining_us = deadline - esp_timer_get_time();
+        page_wake = deadline > 0
+            ? static_cast<int>(std::max<int64_t>(1, (remaining_us + 999999) / 1000000))
+            : kEmptyScheduleRetrySeconds;
+        page_reason = kTimerWakeSchedule;
     }
 
     if (broadcast_wake < 0 && page_wake < 0) {
@@ -1205,9 +1217,12 @@ uint32_t Application::ArmTimerWakeup(uint32_t* programmed_s) {
     } else if (page_reason == kTimerWakeRefresh) {
         ESP_LOGI(kTag, "Timer wake armed in %d s wall / %" PRIu32 " s RC (scale %.4f) for the scheduled weather refresh",
                  wall_s, rc_s, scale);
-    } else {
+    } else if (page_reason == kTimerWakeCalendar) {
         ESP_LOGI(kTag, "Timer wake armed in %d s wall / %" PRIu32 " s RC (scale %.4f) to redraw the calendar",
                  wall_s, rc_s, scale);
+    } else if (page_reason == kTimerWakeSchedule) {
+        ESP_LOGI(kTag, "Timer wake armed in %d s wall / %" PRIu32 " s RC to sync children's schedule",
+                 wall_s, rc_s);
     }
     return static_cast<uint32_t>(wall_s);
 }
@@ -1559,6 +1574,7 @@ int Application::LoadScheduleForUi(bool* all_done) {
     }
 
     const int result = schedule_sync_fetch_manifest(manifest);
+    const int64_t synced_at_us = esp_timer_get_time();
     const int task_count = result >= 0 ? manifest->task_count : -1;
     if (all_done && task_count > 0 && !manifest->read_only) {
         *all_done = manifest->current_task_index >= task_count;
@@ -1578,6 +1594,7 @@ int Application::LoadScheduleForUi(bool* all_done) {
     if (result >= 0 && task_count > 0) {
         PrefetchScheduleIllustrations();
     }
+    schedule_wake_waiting_.store(false, std::memory_order_release);
     if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
         rawdraw_ui_manager_->RequestActivePageRefresh();
     }
@@ -1594,8 +1611,11 @@ int Application::LoadScheduleForUi(bool* all_done) {
         const int refresh_secs = result == 1 && manifest->next_sync_seconds <= 0
             ? kEmptyScheduleRetrySeconds : manifest->next_sync_seconds;
         if (refresh_secs > 0) {
-            ArmScheduleRefreshTimer(refresh_secs);
+            const int elapsed = static_cast<int>((esp_timer_get_time() - synced_at_us) / 1000000);
+            ArmScheduleRefreshTimer(std::max(1, refresh_secs - elapsed));
         }
+    } else if (schedule_refresh_at_us_.load(std::memory_order_acquire) <= esp_timer_get_time()) {
+        ArmScheduleRefreshTimer(60);
     }
     free(manifest);
     return task_count;
@@ -1616,12 +1636,14 @@ void Application::PrefetchScheduleIllustrations() {
 
     bool large_loaded[SCHEDULE_MAX_TASKS] = {};
     bool small_loaded[SCHEDULE_MAX_TASKS] = {};
+    int visible_task_index = -1;
 
     auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
     auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
     if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
     if (auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer()) {
         *snapshot = overview->GetManifest();
+        visible_task_index = overview->GetVisibleTaskIndex();
         for (int i = 0; i < snapshot->task_count; ++i) {
             large_loaded[i] = overview->HasLargeIllustration(i);
             small_loaded[i] = overview->HasSmallIllustration(i);
@@ -1696,7 +1718,7 @@ void Application::PrefetchScheduleIllustrations() {
         return true;
     };
 
-    const int cur = snapshot->current_task_index;
+    const int cur = visible_task_index;
     bool visible_updated = false;
     if (cur >= 0 && cur < snapshot->task_count) {
         visible_updated |= fetch_one(cur, true);
@@ -1713,9 +1735,14 @@ void Application::PrefetchScheduleIllustrations() {
         rawdraw_ui_manager_->RequestActivePageRefresh();
     }
 
+    bool prefetch_updated = false;
     for (int i = 0; i < snapshot->task_count; ++i) {
-        fetch_one(i, true);
-        fetch_one(i, false);
+        prefetch_updated |= fetch_one(i, true);
+        prefetch_updated |= fetch_one(i, false);
+    }
+    if (prefetch_updated &&
+        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) {
+        rawdraw_ui_manager_->RequestActivePageRefresh();
     }
 
     free(snapshot);
@@ -1749,7 +1776,7 @@ void Application::RequestScheduleSync(bool allow_all_done_sleep) {
     }
 }
 
-void Application::AnnouncCurrentTaskTts() {
+void Application::AnnouncCurrentTaskTts(bool force) {
     if (!tts_announcer_is_configured() || !rawdraw_ui_manager_) return;
     auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer();
     if (!overview) return;
@@ -1759,12 +1786,22 @@ void Application::AnnouncCurrentTaskTts() {
     if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
     const auto& manifest = overview->GetManifest();
     const int index = manifest.current_task_index;
-    static int last_announced_id = -1;
-    if (!manifest.read_only && index >= 0 && index < manifest.task_count &&
-        manifest.tasks[index].id != last_announced_id) {
-        last_announced_id = manifest.tasks[index].id;
-        snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
-                 manifest.child_name, manifest.tasks[index].name);
+    static std::string last_announced_key;
+    if (index >= 0 && index < manifest.task_count &&
+        manifest.tasks[index].name[0] != '\0') {
+        const std::string key = std::string(manifest.date) + ":" +
+                                std::to_string(manifest.tasks[index].id) + ":" +
+                                manifest.tasks[index].name;
+        if (force || key != last_announced_key) {
+            last_announced_key = key;
+            if (manifest.child_name[0] != '\0') {
+                snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
+                         manifest.child_name, manifest.tasks[index].name);
+            } else {
+                snprintf(tts_text, sizeof(tts_text), "现在是%s时间",
+                         manifest.tasks[index].name);
+            }
+        }
     }
     if (display_mutex) xSemaphoreGive(display_mutex);
     if (tts_text[0]) tts_announce_async(tts_text);
@@ -1787,6 +1824,7 @@ void Application::ArmScheduleRefreshTimer(int seconds) {
     }
     esp_timer_stop(schedule_refresh_timer_);
     int64_t delay_us = static_cast<int64_t>(seconds) * 1000000LL;
+    schedule_refresh_at_us_.store(esp_timer_get_time() + delay_us, std::memory_order_release);
     ESP_LOGI(kTag, "Schedule refresh in %d seconds", seconds);
     ESP_ERROR_CHECK(esp_timer_start_once(schedule_refresh_timer_, delay_us));
 }
@@ -1964,6 +2002,8 @@ void Application::UpdateStatusBarForUi(bool request_panel_refresh) {
         if (request_panel_refresh &&
             !rawdraw_ui_manager_->IsSleepTeardown() &&
             !defer_wake_refresh_ &&
+            !(schedule_wake_waiting_.load(std::memory_order_acquire) &&
+              rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::ScheduleOverview) &&
             !woke_for_refresh_ && !woke_for_broadcast_ && !resleep_pending_.load()) {
             rawdraw_ui_manager_->RequestActivePageRefresh();
         }

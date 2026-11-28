@@ -1,12 +1,10 @@
 /**
  * @file tts_announcer.h
- * @brief NAS-based TTS announcer — downloads Ogg/Opus from NAS and plays via speaker.
+ * @brief Offline TTS announcer — synthesizes Chinese speech via local LingTTS.
  *
- * Uses the same NAS URL as schedule_sync_client (NVS namespace "epaper", key "nas_url")
- * or the build-time CONFIG_SCHEDULE_DEFAULT_NAS_URL fallback.
- *
- * Audio flow:
- *   POST /api/tts/v1/synthesize → Ogg/Opus → AudioService::PlaySound()
+ * Delegates synthesis and playback to ink::WeatherSpeaker ("小林" voice)
+ * using the on-flash lingtts_model / lingtts_fe partitions; no NAS or
+ * network connection is required.
  */
 
 #ifndef TTS_ANNOUNCER_H
@@ -19,34 +17,33 @@ extern "C" {
 #endif
 
 /**
- * @brief Initialize TTS announcer. Reads NAS URL from NVS.
- * @return 0 on success, -1 if NAS URL not configured.
+ * @brief Initialize offline TTS announcer.
+ * @return 0 on success
  */
 int tts_announcer_init(void);
 
 /**
- * @brief Check if TTS announcer is configured and ready.
+ * @brief Check if offline TTS announcer is initialized and ready.
  */
 bool tts_announcer_is_configured(void);
 
 /**
- * @brief Synthesize and play text synchronously.
+ * @brief Queue text for local LingTTS synthesis and playback.
  *
- * Blocks until audio download + queue push completes (not until playback finishes).
- * Do NOT call from the UI task — use tts_announce_async() instead.
+ * Delegates to WeatherSpeaker::Speak(), which synthesizes asynchronously on
+ * its worker task and interrupts any previous announcement.
  *
- * @param text  UTF-8 text to announce (max ~200 chars for reasonable latency)
+ * @param text  UTF-8 text to announce
  * @return 0 on success, -1 on error
  */
 int tts_announce(const char* text);
 
 /**
- * @brief Synthesize and play text in a background FreeRTOS task.
+ * @brief Synthesize and play text asynchronously via local LingTTS.
  *
  * Safe to call from any context including UI task.
- * The task self-deletes after playback is queued.
  *
- * @param text  UTF-8 text to announce (copied internally)
+ * @param text  UTF-8 text to announce
  */
 void tts_announce_async(const char* text);
 

@@ -63,7 +63,7 @@ public:
     void AdvanceScheduleTask();
     int LoadScheduleForUi(bool* all_done = nullptr);
     void RequestScheduleSync(bool allow_all_done_sleep = false);
-    void AnnouncCurrentTaskTts();
+    void AnnouncCurrentTaskTts(bool force = false);
     void EnterWifiConfigMode();
 
 private:
@@ -75,6 +75,8 @@ private:
     std::atomic<bool> schedule_sync_requested_{false};
     std::atomic<bool> schedule_sync_allow_sleep_{false};
     std::atomic<bool> schedule_all_done_sleep_{false};
+    std::atomic<int64_t> schedule_refresh_at_us_{0};
+    std::atomic<bool> schedule_wake_waiting_{false};
     std::atomic<bool> schedule_advance_requested_{false};
     std::atomic<bool> epaper_sleep_requested_{false};
     std::atomic<int> epaper_sleep_seconds_{0};
