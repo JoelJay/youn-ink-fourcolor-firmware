@@ -1072,7 +1072,15 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return false;
     }
 
-    const bool handled = renderer->HandleInput(event);
+    bool handled = false;
+    if (current_page_ == RawDrawPageId::ScheduleOverview) {
+        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
+        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+        handled = renderer->HandleInput(event);
+        if (mutex) xSemaphoreGive(mutex);
+    } else {
+        handled = renderer->HandleInput(event);
+    }
 
     if (handled) {
         if (navigation_click) {
@@ -1093,6 +1101,11 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
             if (!TryDisplayCurrentPhotoRaw4Color()) {
                 TriggerRefresh(false);
             }
+        }
+        if (current_page_ == RawDrawPageId::ScheduleOverview &&
+            (event.type == rawdraw::ButtonEvent::kUpClick ||
+             event.type == rawdraw::ButtonEvent::kDownClick)) {
+            Application::GetInstance().AnnouncCurrentTaskTts(true);
         }
     } else if (settings_nav) {
         std::lock_guard<std::mutex> lock(ui_state_mutex_);

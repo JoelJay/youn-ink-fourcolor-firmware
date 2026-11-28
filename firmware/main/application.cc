@@ -1776,6 +1776,30 @@ void Application::RequestScheduleSync(bool allow_all_done_sleep) {
     }
 }
 
+static std::string FormatScheduleDurationForSpeech(const char* duration) {
+    if (!duration || duration[0] == '\0') return "";
+    const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    if (strlen(duration) == 11 &&
+        duration[2] == ':' && duration[5] == '-' && duration[8] == ':' &&
+        is_digit(duration[0]) && is_digit(duration[1]) &&
+        is_digit(duration[3]) && is_digit(duration[4]) &&
+        is_digit(duration[6]) && is_digit(duration[7]) &&
+        is_digit(duration[9]) && is_digit(duration[10])) {
+        const int sh = (duration[0] - '0') * 10 + (duration[1] - '0');
+        const int sm = (duration[3] - '0') * 10 + (duration[4] - '0');
+        const int eh = (duration[6] - '0') * 10 + (duration[7] - '0');
+        const int em = (duration[9] - '0') * 10 + (duration[10] - '0');
+        char start_buf[16];
+        char end_buf[16];
+        if (sm == 0) snprintf(start_buf, sizeof(start_buf), "%d点", sh);
+        else snprintf(start_buf, sizeof(start_buf), "%d点%d分", sh, sm);
+        if (em == 0) snprintf(end_buf, sizeof(end_buf), "%d点", eh);
+        else snprintf(end_buf, sizeof(end_buf), "%d点%d分", eh, em);
+        return std::string(start_buf) + "到" + end_buf;
+    }
+    return duration;
+}
+
 void Application::AnnouncCurrentTaskTts(bool force) {
     if (!rawdraw_ui_manager_) return;
     auto* overview = rawdraw_ui_manager_->GetScheduleOverviewRenderer();
@@ -1811,8 +1835,10 @@ void Application::AnnouncCurrentTaskTts(bool force) {
                              manifest.tasks[index].name);
                 }
             } else if (manifest.tasks[index].duration[0] != '\0') {
+                const std::string spoken_duration =
+                    FormatScheduleDurationForSpeech(manifest.tasks[index].duration);
                 snprintf(tts_text, sizeof(tts_text), "%s，%s",
-                         manifest.tasks[index].duration, manifest.tasks[index].name);
+                         spoken_duration.c_str(), manifest.tasks[index].name);
             } else {
                 snprintf(tts_text, sizeof(tts_text), "%s", manifest.tasks[index].name);
             }
