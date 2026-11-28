@@ -21,6 +21,7 @@
 #include "settings_item_index.h"
 #include "common/photo_storage.h"
 #include "common/schedule_sync_client.h"
+#include "common/tts_announcer.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -1045,15 +1046,14 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return true;
     }
 
-    // Schedule page navigation
+    // Schedule page navigation: BOOT click speaks visible/current task, double click syncs.
     if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootClick) {
-        if (HasScheduleTasks(true)) {
-            Application::GetInstance().AdvanceScheduleTask();
-        }
+        Application::GetInstance().AnnouncCurrentTaskTts(true);
         return true;
     }
     if (current_page_ == RawDrawPageId::ScheduleOverview && event.type == rawdraw::ButtonEvent::kBootDoubleClick) {
         ESP_LOGI(kTag, "Manual schedule refresh (BOOT double click)");
+        tts_announcer_stop();
         auto& app = Application::GetInstance();
         if (!WifiManager::GetInstance().IsConnected()) {
             ESP_LOGI(kTag, "WiFi not connected, starting station for manual refresh");

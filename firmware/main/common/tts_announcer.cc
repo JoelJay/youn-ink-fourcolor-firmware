@@ -47,3 +47,7 @@ int tts_announce(const char* text) {
 void tts_announce_async(const char* text) {
     (void)tts_announce(text);
 }
+
+void tts_announcer_stop(void) {
+    ink::WeatherSpeaker::GetInstance().Stop();
+}

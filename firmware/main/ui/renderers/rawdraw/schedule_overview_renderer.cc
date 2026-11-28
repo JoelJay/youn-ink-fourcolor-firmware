@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <esp_heap_caps.h>
+#include <esp_log.h>
 
 namespace rawdraw {
 namespace {
@@ -62,10 +63,27 @@ void ScheduleOverviewRenderer::Init(int width, int height) {
 }
 
 void ScheduleOverviewRenderer::SetManifest(const schedule_manifest_t& manifest) {
+    int next_browsed_index = -1;
+    const int old_current = manifest_.current_task_index;
+    const int new_current = manifest.current_task_index;
+    const bool same_active_task = old_current >= 0 && old_current < manifest_.task_count &&
+                                  new_current >= 0 && new_current < manifest.task_count &&
+                                  manifest_.tasks[old_current].id == manifest.tasks[new_current].id;
+    if (browsed_task_index_ >= 0 && browsed_task_index_ < manifest_.task_count &&
+        same_active_task && manifest_.read_only == manifest.read_only &&
+        strcmp(manifest_.date, manifest.date) == 0) {
+        const int browsed_id = manifest_.tasks[browsed_task_index_].id;
+        for (int i = 0; i < manifest.task_count; ++i) {
+            if (manifest.tasks[i].id == browsed_id) {
+                next_browsed_index = i;
+                break;
+            }
+        }
+    }
     manifest_ = manifest;
     has_manifest_ = true;
     sync_failed_ = false;
-    selected_upcoming_ = 0;
+    browsed_task_index_ = next_browsed_index;
     memset(illus_large_loaded_, 0, sizeof(illus_large_loaded_));
     memset(illus_loaded_, 0, sizeof(illus_loaded_));
     needs_full_refresh_ = true;
@@ -128,7 +146,7 @@ void ScheduleOverviewRenderer::Render(uint8_t* fb, int width, int height) {
 }
 
 void ScheduleOverviewRenderer::DrawMainCard(uint8_t* fb, int w, int h) {
-    const int cur = manifest_.current_task_index;
+    const int cur = GetVisibleTaskIndex();
     if (cur < 0 || cur >= manifest_.task_count) return;
     const schedule_task_t& task = manifest_.tasks[cur];
 
@@ -149,7 +167,8 @@ void ScheduleOverviewRenderer::DrawMainCard(uint8_t* fb, int w, int h) {
     }
     DrawRoundRect(fb, w, h, {14, kHeroY + 5, 66, 20}, 5, RED, RED, 0);
     DrawCenteredText(fb, w, h, 14, kHeroY + 5, 66, 20,
-                     manifest_.read_only ? "作息安排" : "现在做",
+                     manifest_.read_only ? "作息安排" :
+                     cur != manifest_.current_task_index ? "查看任务" : "现在做",
                      &SourceHanSansSC_Regular_slim, WHITE);
 
     DrawCenteredText(fb, w, h, kHeroTextX, kHeroY + 37, kHeroTextW, 48,
@@ -186,15 +205,14 @@ void ScheduleOverviewRenderer::DrawProgressDots(uint8_t* fb, int w, int h) {
 }
 
 void ScheduleOverviewRenderer::DrawUpcomingSection(uint8_t* fb, int w, int h) {
-    const int cur = manifest_.current_task_index;
+    const int cur = GetVisibleTaskIndex();
     int card_index = 0;
     for (int i = cur + 1; i < manifest_.task_count && card_index < 3; ++i) {
         if (strcmp(manifest_.tasks[i].status, "done") == 0) continue;
         const schedule_task_t& task = manifest_.tasks[i];
         const int x = 10 + card_index * (kUpcomingW + kUpcomingGap);
-        const bool selected = card_index == selected_upcoming_;
         DrawRoundRect(fb, w, h, {x, kUpcomingY, kUpcomingW, kUpcomingH}, 7,
-                      WHITE, selected ? RED : BLACK, selected ? 2 : 1);
+                      WHITE, BLACK, 1);
 
         if (illus_small_buf_ && illus_loaded_[i]) {
             const int image_x = x + (kUpcomingW - SCHEDULE_ILLUS_SMALL_W) / 2;
@@ -207,8 +225,6 @@ void ScheduleOverviewRenderer::DrawUpcomingSection(uint8_t* fb, int w, int h) {
         const int label_y = kUpcomingY + 3;
         DrawCenteredText(fb, w, h, label_x, label_y, label_w, kUpcomingLabelH,
                          task.name, &SourceHanSansSC_Regular_slim, BLACK);
-        DrawRoundRectBorder(fb, w, h, {x, kUpcomingY, kUpcomingW, kUpcomingH}, 7,
-                            selected ? 2 : 1, selected ? RED : BLACK);
         ++card_index;
     }
 
@@ -216,55 +232,37 @@ void ScheduleOverviewRenderer::DrawUpcomingSection(uint8_t* fb, int w, int h) {
         DrawRoundRect(fb, w, h, {10, kUpcomingY, w - 20, kUpcomingH}, 8,
                       WHITE, RED, 2);
         DrawCenteredText(fb, w, h, 10, kUpcomingY, w - 20, kUpcomingH,
-                         manifest_.read_only ? "今天最后一项" : "今天完成啦",
-                         manifest_.read_only ? &SourceHanSansSC_Regular_slim
-                                             : &SourceHanSansSC_Schedule_36, RED);
+                         cur < manifest_.task_count ? "没有后续任务" : "今天完成啦",
+                         &SourceHanSansSC_Regular_slim, RED);
     }
 }
 
 void ScheduleOverviewRenderer::DrawFooter(uint8_t* fb, int w, int h) {
     FooterBar footer;
     footer.SetBounds(w, h);
-    if (manifest_.task_count == 0 || manifest_.read_only) {
-        footer.SetText(manifest_.read_only ? "上/下 查看" : nullptr, nullptr, "双击 同步");
+    if (manifest_.task_count == 0) {
+        footer.SetText(nullptr, nullptr, "双击 拉取");
     } else {
-        footer.SetText("上/下 选择", nullptr, "确认 开始");
+        footer.SetText("上/下 查看", "单击 播报", "双击 拉取");
     }
     footer.Draw(fb, w, h);
 }
 
 bool ScheduleOverviewRenderer::HandleInput(const ButtonEvent& event) {
-    if (manifest_.read_only) {
-        int next = manifest_.current_task_index;
-        if (event.type == ButtonEvent::kUpClick) --next;
-        if (event.type == ButtonEvent::kDownClick) ++next;
-        if (next < 0 || next >= manifest_.task_count || next == manifest_.current_task_index) return false;
-        manifest_.current_task_index = next;
-        needs_full_refresh_ = true;
-        return true;
-    }
-    if (event.type == ButtonEvent::kUpClick && selected_upcoming_ > 0) {
-        --selected_upcoming_;
-        needs_full_refresh_ = true;
-        return true;
-    }
-    if (event.type == ButtonEvent::kDownClick) {
-        int upcoming_count = 0;
-        for (int i = manifest_.current_task_index + 1; i < manifest_.task_count; ++i) {
-            if (strcmp(manifest_.tasks[i].status, "done") != 0) ++upcoming_count;
-            if (upcoming_count == 3) break;
-        }
-        if (selected_upcoming_ + 1 < upcoming_count) {
-            ++selected_upcoming_;
-            needs_full_refresh_ = true;
-            return true;
-        }
-    }
-    if (event.type == ButtonEvent::kBootClick) {
-        needs_full_refresh_ = true;
-        return true;
-    }
-    return false;
+    if (manifest_.task_count == 0 ||
+        (event.type != ButtonEvent::kUpClick && event.type != ButtonEvent::kDownClick)) return false;
+
+    const int visible = GetVisibleTaskIndex();
+    const int delta = event.type == ButtonEvent::kUpClick ? -1 : 1;
+    const int next = visible >= manifest_.task_count && delta > 0 ? 0 : visible + delta;
+    if (next < 0 || next >= manifest_.task_count) return false;
+
+    // Browsing does not change the active task used by TTS and the NAS.
+    browsed_task_index_ = next == manifest_.current_task_index ? -1 : next;
+    needs_full_refresh_ = true;
+    ESP_LOGI("ScheduleOverview", "Browse task %d/%d (active=%d)",
+             next + 1, manifest_.task_count, manifest_.current_task_index + 1);
+    return true;
 }
 
 }  // namespace rawdraw

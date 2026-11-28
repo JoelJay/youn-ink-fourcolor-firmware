@@ -1785,21 +1785,36 @@ void Application::AnnouncCurrentTaskTts(bool force) {
     auto* display_mutex = lcd ? lcd->GetMutex() : nullptr;
     if (display_mutex) xSemaphoreTake(display_mutex, portMAX_DELAY);
     const auto& manifest = overview->GetManifest();
-    const int index = manifest.current_task_index;
+    const int index = force ? overview->GetVisibleTaskIndex() : manifest.current_task_index;
     static std::string last_announced_key;
-    if (index >= 0 && index < manifest.task_count &&
-        manifest.tasks[index].name[0] != '\0') {
+    if (manifest.task_count == 0) {
+        if (force) {
+            snprintf(tts_text, sizeof(tts_text), "今天还没有安排日程");
+        }
+    } else if (index >= manifest.task_count) {
+        if (force) {
+            snprintf(tts_text, sizeof(tts_text), "今天的日程全部完成了");
+        }
+    } else if (index >= 0 && manifest.tasks[index].name[0] != '\0') {
+        const bool is_active = index == manifest.current_task_index;
         const std::string key = std::string(manifest.date) + ":" +
                                 std::to_string(manifest.tasks[index].id) + ":" +
                                 manifest.tasks[index].name;
         if (force || key != last_announced_key) {
-            last_announced_key = key;
-            if (manifest.child_name[0] != '\0') {
-                snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
-                         manifest.child_name, manifest.tasks[index].name);
+            if (is_active) {
+                last_announced_key = key;
+                if (manifest.child_name[0] != '\0') {
+                    snprintf(tts_text, sizeof(tts_text), "%s，现在是%s时间",
+                             manifest.child_name, manifest.tasks[index].name);
+                } else {
+                    snprintf(tts_text, sizeof(tts_text), "现在是%s时间",
+                             manifest.tasks[index].name);
+                }
+            } else if (manifest.tasks[index].duration[0] != '\0') {
+                snprintf(tts_text, sizeof(tts_text), "%s，%s",
+                         manifest.tasks[index].duration, manifest.tasks[index].name);
             } else {
-                snprintf(tts_text, sizeof(tts_text), "现在是%s时间",
-                         manifest.tasks[index].name);
+                snprintf(tts_text, sizeof(tts_text), "%s", manifest.tasks[index].name);
             }
         }
     }

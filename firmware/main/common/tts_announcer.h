@@ -47,6 +47,11 @@ int tts_announce(const char* text);
  */
 void tts_announce_async(const char* text);
 
+/**
+ * @brief Stop any ongoing or queued offline TTS announcement.
+ */
+void tts_announcer_stop(void);
+
 #ifdef __cplusplus
 }
 #endif
