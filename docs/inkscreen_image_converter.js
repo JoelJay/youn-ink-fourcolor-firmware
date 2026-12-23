@@ -8,7 +8,7 @@
  *
  * The algorithm matches the firmware HTML uploader:
  * 1. Decode the source image to RGBA.
- * 2. Resize/pad to exactly 400x300 on a white background.
+ * 2. Optionally rotate and resize/crop (`--fit cover` or `--fit contain`) to 400x300 on a white background.
  * 3. Apply Floyd-Steinberg dithering.
  * 4. Pack pixels into the raw format expected by /upload.
  *
@@ -16,7 +16,7 @@
  * CLI uses `sharp` only for image decode/resize:
  *
  *   npm install sharp
- *   node inkscreen_image_converter.js input.jpg output.bin bwry2bpp
+ *   node inkscreen_image_converter.js input.jpg output.bin bwry2bpp --fit cover
  *   curl -X POST "http://DEVICE_IP/upload?format=bwry2bpp" \
  *     -H "Content-Type: application/octet-stream" \
  *     --data-binary "@output.bin"
@@ -178,7 +178,7 @@ function diffuseRgb(work, width, height, x, y, errR, errG, errB) {
   add(1, 1, 1 / 16);
 }
 
-async function loadImageRgbaWithSharp(inputPath) {
+async function loadImageRgbaWithSharp(inputPath, options = {}) {
   let sharp;
   try {
     sharp = require("sharp");
@@ -186,11 +186,33 @@ async function loadImageRgbaWithSharp(inputPath) {
     throw new Error("CLI mode requires sharp. Run: npm install sharp");
   }
 
-  const { data } = await sharp(inputPath)
-    .resize(SCREEN_WIDTH, SCREEN_HEIGHT, {
-      fit: "contain",
+  const fit = options.fit || "contain";
+  if (fit !== "cover" && fit !== "contain") {
+    throw new Error(`Unsupported fit mode "${fit}". Expected "cover" or "contain".`);
+  }
+
+  const rotate = options.rotate === undefined ? 0 : Number(options.rotate);
+  if (!Number.isFinite(rotate)) {
+    throw new Error(`Invalid rotate degrees "${options.rotate}". Expected a finite number.`);
+  }
+
+  let pipeline = sharp(inputPath);
+  if (rotate !== 0) {
+    pipeline = pipeline.rotate(rotate, {
       background: { r: 255, g: 255, b: 255, alpha: 1 },
-    })
+    });
+  }
+
+  const resizeOptions = {
+    fit,
+    background: { r: 255, g: 255, b: 255, alpha: 1 },
+  };
+  if (fit === "cover") {
+    resizeOptions.position = "centre";
+  }
+
+  const { data } = await pipeline
+    .resize(SCREEN_WIDTH, SCREEN_HEIGHT, resizeOptions)
     .ensureAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
@@ -198,21 +220,67 @@ async function loadImageRgbaWithSharp(inputPath) {
   return data;
 }
 
+function parseCliArgs(argv) {
+  const positional = [];
+  let fit = "contain";
+  let rotate = 0;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--fit") {
+      if (i + 1 >= argv.length) {
+        throw new Error("Missing value for --fit (expected cover or contain)");
+      }
+      fit = argv[++i];
+    } else if (arg.startsWith("--fit=")) {
+      fit = arg.slice("--fit=".length);
+    } else if (arg === "--rotate") {
+      if (i + 1 >= argv.length) {
+        throw new Error("Missing value for --rotate (expected degrees)");
+      }
+      rotate = Number(argv[++i]);
+    } else if (arg.startsWith("--rotate=")) {
+      rotate = Number(arg.slice("--rotate=".length));
+    } else if (arg.startsWith("--")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const [input, output, format = "bwry2bpp"] = positional;
+  if (fit !== "cover" && fit !== "contain") {
+    throw new Error(`Invalid --fit value "${fit}". Expected "cover" or "contain".`);
+  }
+  if (!Number.isFinite(rotate)) {
+    throw new Error("Invalid --rotate value. Expected a finite number of degrees.");
+  }
+  if (format !== "bwry2bpp" && format !== "1bpp") {
+    throw new Error(`Invalid format "${format}". Expected "bwry2bpp" or "1bpp".`);
+  }
+
+  return { input, output, format, fit, rotate };
+}
+
 async function cli() {
   const fs = require("fs/promises");
-  const [input, output, format = "bwry2bpp"] = process.argv.slice(2);
+  const { input, output, format, fit, rotate } = parseCliArgs(process.argv.slice(2));
 
   if (!input || !output) {
-    console.error("Usage: node inkscreen_image_converter.js <input-image> <output.bin> [bwry2bpp|1bpp]");
+    console.error(
+      "Usage: node inkscreen_image_converter.js <input-image> <output.bin> [bwry2bpp|1bpp] [--fit cover|contain] [--rotate <degrees>]"
+    );
     process.exit(2);
   }
 
-  const rgba = await loadImageRgbaWithSharp(input);
+  const rgba = await loadImageRgbaWithSharp(input, { fit, rotate });
   const bin = format === "1bpp" ? rgbaTo1bpp(rgba) : rgbaToBwry2bpp(rgba);
   await fs.writeFile(output, bin);
 
   const expected = format === "1bpp" ? SIZE_1BPP : SIZE_2BPP;
-  console.log(`Wrote ${output} (${bin.length} bytes, expected ${expected}, format=${format})`);
+  console.log(
+    `Wrote ${output} (${bin.length} bytes, expected ${expected}, format=${format}, fit=${fit}, rotate=${rotate})`
+  );
 }
 
 if (typeof module !== "undefined") {
@@ -224,6 +292,7 @@ if (typeof module !== "undefined") {
     rgbaTo1bpp,
     rgbaToBwry2bpp,
     loadImageRgbaWithSharp,
+    parseCliArgs,
   };
 }
 

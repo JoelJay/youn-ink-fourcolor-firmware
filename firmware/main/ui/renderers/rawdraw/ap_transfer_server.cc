@@ -56,22 +56,28 @@ const char kUploadHtml[] = R"HTML(
 </style></head><body><main class="app">
 <div class="top"><div><div class="brand">墨水屏传图</div><div class="muted" id="endpoint">读取服务地址...</div></div><div class="row"><button class="btn secondary" id="settingsBtn">设置</button><button class="btn secondary icon" id="helpBtn">!</button><div class="pill">400x300</div></div></div>
 <section class="note" id="helpPanel" style="display:none"><b>功能说明</b><ul><li>支持 1 BP 黑白和 2 BP 四色图片上传，保存后可在设备相册查看。</li><li>轮播关闭后，大图会固定停在当前图片；开启后，设备在相册大图模式按周期自动切换。</li><li>局域网服务开启时，页面顶部会显示设备本地 IP，可用手机或 NAS/本地 server 管理图片。</li><li>关闭服务只停止本地传图网页；关闭并省电会停止服务和 WiFi，进入 deep sleep，按 BOOT 唤醒。</li><li>极致省电建议：选好大图，关闭轮播，再执行关闭并省电，墨水屏会保留最后画面。</li></ul></section>
-<section class="panel split"><div><div class="title">发送图片</div><p class="muted">先选择图片，预览转换效果，再发送到设备。</p><div class="row"><label class="radio"><input name="fmt" type="radio" value="1bpp" checked>1 BP 黑白</label><label class="radio"><input name="fmt" type="radio" value="bwry2bpp">2 BP 四色</label></div><div class="row" style="margin-top:8px"><button class="btn yellow" id="pick">选择图片</button><button class="btn" id="send" disabled>发送</button></div><input class="file" id="file" type="file" accept="image/*"><div class="status" id="status">等待选择</div></div><div><canvas class="preview" id="preview" width="400" height="300"></canvas></div></section>
+<section class="panel split"><div><div class="title">发送图片</div><p class="muted">先选择图片，预览转换效果，再发送到设备；支持一次多选自动排队上传。</p><div class="row"><label class="radio"><input name="fmt" type="radio" value="1bpp">1 BP 黑白</label><label class="radio"><input name="fmt" type="radio" value="bwry2bpp" checked>2 BP 四色</label></div><div class="row" style="margin-top:6px"><label class="radio"><input name="fit" type="radio" value="cover" checked>铺满 Cover</label><label class="radio"><input name="fit" type="radio" value="contain">完整 Contain</label></div><div class="row" style="margin-top:8px"><button class="btn yellow" id="pick">选择图片</button><button class="btn secondary" id="rotate" disabled>旋转 90°</button><button class="btn" id="send" disabled>发送</button></div><input class="file" id="file" type="file" accept="image/*" multiple><div class="status" id="status">等待选择</div></div><div><canvas class="preview" id="preview" width="400" height="300"></canvas></div></section>
 <section class="panel" id="settingsPanel" style="display:none"><div class="bar"><b>相册轮播周期</b><span class="muted" id="settingsState"></span></div><div class="row"><label class="radio"><input name="slide" type="radio" value="0">关闭</label><label class="radio"><input name="slide" type="radio" value="5">5min</label><label class="radio"><input name="slide" type="radio" value="10">10min</label><label class="radio"><input name="slide" type="radio" value="30">30min</label><button class="btn yellow" id="saveSettings">保存设置</button><button class="btn secondary" id="stopService">关闭服务</button><button class="btn danger" id="sleepNow">关闭并省电</button></div></section>
 <section class="panel"><div class="bar"><div><b>设备图片</b> <span class="muted" id="count"></span></div><div class="row"><button class="btn secondary" id="reload">刷新</button><button class="btn danger" id="batch" disabled>删除选中</button></div></div><div id="photos" class="grid"><div class="empty">读取中...</div></div></section>
 </main>
 <div class="modal" id="modal"><div class="dialog"><button class="close" id="close">×</button><canvas class="big" id="big" width="400" height="300"></canvas><div class="meta"><input id="mTitle" style="width:100%;padding:7px;border:1px solid #111;font-weight:800"><div class="row" style="margin-top:6px"><input id="mDate" placeholder="日期" style="flex:1;padding:7px;border:1px solid #111"><input id="mLocation" placeholder="地点" style="flex:1;padding:7px;border:1px solid #111"></div><textarea id="mBody" rows="3" style="width:100%;margin-top:6px;padding:7px;border:1px solid #111"></textarea><div class="muted" id="mMeta" style="margin-top:5px"></div><div class="row" style="margin-top:8px"><button class="btn yellow" id="mSave">保存信息</button><button class="btn secondary" id="mUp">上移</button><button class="btn secondary" id="mDown">下移</button><button class="btn danger" id="mDelete">删除这张</button></div></div></div></div>
 <script>
-const W=400,H=300,photosEl=document.getElementById('photos'),statusEl=document.getElementById('status'),pv=document.getElementById('preview'),fileEl=document.getElementById('file'),sendBtn=document.getElementById('send'),batchBtn=document.getElementById('batch'),countEl=document.getElementById('count'),settingsPanel=document.getElementById('settingsPanel'),settingsState=document.getElementById('settingsState'),endpointEl=document.getElementById('endpoint');let pending=null,pendingFmt='1bpp',items=[],selected=new Set(),active=null;
+const W=400,H=300,photosEl=document.getElementById('photos'),statusEl=document.getElementById('status'),pv=document.getElementById('preview'),fileEl=document.getElementById('file'),pickBtn=document.getElementById('pick'),rotateBtn=document.getElementById('rotate'),sendBtn=document.getElementById('send'),batchBtn=document.getElementById('batch'),countEl=document.getElementById('count'),settingsPanel=document.getElementById('settingsPanel'),settingsState=document.getElementById('settingsState'),endpointEl=document.getElementById('endpoint');let pending=null,pendingFmt='bwry2bpp',pendingFile=null,rotation=0,uploading=false,items=[],selected=new Set(),active=null;
 async function loadStatus(){try{const j=await (await fetch('/status')).json();endpointEl.textContent=`${j.mode==='lan'?'LAN':'InkScreen-AP'} / ${j.ip}`;document.title=`墨水屏传图 ${j.ip}`}catch(e){endpointEl.textContent='服务地址读取失败'}}
 function fmt(){return document.querySelector('input[name=fmt]:checked').value}
+function fitMode(){return document.querySelector('input[name=fit]:checked').value}
+function titleFromFile(f){return f&&f.name?f.name.replace(/\.[^/.]+$/,'').trim():''}
+function updateRotateLabel(){rotateBtn.textContent=rotation?`旋转 90° (${rotation}°)`:'旋转 90°'}
 function rgba(c){return c===0?[0,0,0]:c===1?[255,255,255]:c===2?[255,217,0]:[220,0,0]}
 function draw1(buf,canvas){const ctx=canvas.getContext('2d'),img=ctx.createImageData(W,H),d=img.data;for(let p=0,i=0;p<W*H;p++,i+=4){const v=(buf[p>>3]&(1<<(7-(p&7))))?255:0;d[i]=d[i+1]=d[i+2]=v;d[i+3]=255}ctx.putImageData(img,0,0)}
 function draw2(buf,canvas){const ctx=canvas.getContext('2d'),img=ctx.createImageData(W,H),d=img.data;for(let p=0,i=0;p<W*H;p++,i+=4){const b=buf[p>>2],c=(b>>(6-((p&3)*2)))&3,r=rgba(c);d[i]=r[0];d[i+1]=r[1];d[i+2]=r[2];d[i+3]=255}ctx.putImageData(img,0,0)}
-function fitImage(file){return new Promise((res,rej)=>{const img=new Image();img.onload=()=>{const c=document.createElement('canvas');c.width=W;c.height=H;const x=c.getContext('2d',{willReadFrequently:true});x.fillStyle='#fff';x.fillRect(0,0,W,H);const s=Math.min(W/img.width,H/img.height),w=Math.round(img.width*s),h=Math.round(img.height*s);x.drawImage(img,(W-w)/2,(H-h)/2,w,h);URL.revokeObjectURL(img.src);res(x.getImageData(0,0,W,H).data)};img.onerror=rej;img.src=URL.createObjectURL(file)})}
-async function convert(file){const data=await fitImage(file),mode=fmt();pendingFmt=mode;if(mode==='bwry2bpp'){const work=new Array(H);for(let y=0;y<H;y++){work[y]=new Array(W);for(let x=0;x<W;x++){const i=(y*W+x)*4;work[y][x]={r:data[i],g:data[i+1],b:data[i+2]}}}const pal=[[0,0,0],[255,255,255],[255,0,0],[255,255,0]];const out=new Uint8Array(30000);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const old=work[y][x];let minD=1e9,cIdx=0,cRgb=pal[0];for(let k=0;k<4;k++){const d=0.299*(old.r-pal[k][0])**2+0.587*(old.g-pal[k][1])**2+0.114*(old.b-pal[k][2])**2;if(d<minD){minD=d;cIdx=k;cRgb=pal[k]}}const bwry=cIdx===0?0:cIdx===1?1:cIdx===2?3:2;out[(y*W+x)>>2]|=bwry<<(6-((y*W+x)&3)*2);const eR=old.r-cRgb[0],eG=old.g-cRgb[1],eB=old.b-cRgb[2];const dist=(dy,dx,f)=>{const ny=y+dy,nx=x+dx;if(ny>=0&&ny<H&&nx>=0&&nx<W){work[ny][nx].r+=eR*f;work[ny][nx].g+=eG*f;work[ny][nx].b+=eB*f}};dist(0,1,7/16);dist(1,-1,3/16);dist(1,0,5/16);dist(1,1,1/16)}draw2(out,pv);return out}const gray=new Int16Array(W*H);for(let p=0,i=0;p<gray.length;p++,i+=4)gray[p]=(data[i]*30+data[i+1]*59+data[i+2]*11)/100|0;const out=new Uint8Array(15000);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const p=y*W+x,old=Math.max(0,Math.min(255,gray[p])),nw=old>128?255:0,err=old-nw;if(nw>128)out[p>>3]|=1<<(7-(p&7));if(x+1<W)gray[p+1]+=err*7/16;if(y+1<H){if(x>0)gray[p+W-1]+=err*3/16;gray[p+W]+=err*5/16;if(x+1<W)gray[p+W+1]+=err/16}}draw1(out,pv);return out}
-document.getElementById('pick').onclick=()=>fileEl.click();fileEl.onchange=async()=>{const f=fileEl.files[0];if(!f)return;statusEl.textContent='转换中...';try{pending=await convert(f);sendBtn.disabled=false;statusEl.textContent=`已预览 ${pendingFmt==='bwry2bpp'?'2 BP 四色':'1 BP 黑白'}，确认后点击发送`}catch(e){statusEl.textContent='图片处理失败';sendBtn.disabled=true}};document.querySelectorAll('input[name=fmt]').forEach(r=>r.onchange=()=>{if(fileEl.files[0])fileEl.onchange()});
-sendBtn.onclick=async()=>{if(!pending)return;sendBtn.disabled=true;statusEl.textContent='上传中...';try{const r=await fetch('/upload?format='+encodeURIComponent(pendingFmt),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:pending});const j=await r.json();statusEl.textContent=j.success?'已发送并保存':'失败: '+(j.error||'unknown');await loadPhotos()}catch(e){statusEl.textContent='网络错误'}sendBtn.disabled=false};
+function fitImage(file,rotDeg=rotation,fit=fitMode()){return new Promise((res,rej)=>{const img=new Image();img.onload=()=>{const rot=((rotDeg%360)+360)%360,swap=rot===90||rot===270,rw=swap?img.height:img.width,rh=swap?img.width:img.height;const src=document.createElement('canvas');src.width=rw;src.height=rh;const sx=src.getContext('2d');sx.translate(rw/2,rh/2);sx.rotate(rot*Math.PI/180);sx.drawImage(img,-img.width/2,-img.height/2);const c=document.createElement('canvas');c.width=W;c.height=H;const x=c.getContext('2d',{willReadFrequently:true});x.fillStyle='#fff';x.fillRect(0,0,W,H);const s=fit==='cover'?Math.max(W/rw,H/rh):Math.min(W/rw,H/rh),w=fit==='cover'?Math.ceil(rw*s):Math.round(rw*s),h=fit==='cover'?Math.ceil(rh*s):Math.round(rh*s);x.drawImage(src,(W-w)/2,(H-h)/2,w,h);URL.revokeObjectURL(img.src);res(x.getImageData(0,0,W,H).data)};img.onerror=e=>{URL.revokeObjectURL(img.src);rej(e)};img.src=URL.createObjectURL(file)})}
+async function convert(file,rotDeg=rotation,fit=fitMode(),mode=fmt()){const data=await fitImage(file,rotDeg,fit);pendingFmt=mode;if(mode==='bwry2bpp'){const work=new Array(H);for(let y=0;y<H;y++){work[y]=new Array(W);for(let x=0;x<W;x++){const i=(y*W+x)*4;work[y][x]={r:data[i],g:data[i+1],b:data[i+2]}}}const pal=[[0,0,0],[255,255,255],[255,0,0],[255,255,0]];const out=new Uint8Array(30000);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const old=work[y][x];let minD=1e9,cIdx=0,cRgb=pal[0];for(let k=0;k<4;k++){const d=0.299*(old.r-pal[k][0])**2+0.587*(old.g-pal[k][1])**2+0.114*(old.b-pal[k][2])**2;if(d<minD){minD=d;cIdx=k;cRgb=pal[k]}}const bwry=cIdx===0?0:cIdx===1?1:cIdx===2?3:2;out[(y*W+x)>>2]|=bwry<<(6-((y*W+x)&3)*2);const eR=old.r-cRgb[0],eG=old.g-cRgb[1],eB=old.b-cRgb[2];const dist=(dy,dx,f)=>{const ny=y+dy,nx=x+dx;if(ny>=0&&ny<H&&nx>=0&&nx<W){work[ny][nx].r+=eR*f;work[ny][nx].g+=eG*f;work[ny][nx].b+=eB*f}};dist(0,1,7/16);dist(1,-1,3/16);dist(1,0,5/16);dist(1,1,1/16)}draw2(out,pv);return out}const gray=new Int16Array(W*H);for(let p=0,i=0;p<gray.length;p++,i+=4)gray[p]=(data[i]*30+data[i+1]*59+data[i+2]*11)/100|0;const out=new Uint8Array(15000);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const p=y*W+x,old=Math.max(0,Math.min(255,gray[p])),nw=old>128?255:0,err=old-nw;if(nw>128)out[p>>3]|=1<<(7-(p&7));if(x+1<W)gray[p+1]+=err*7/16;if(y+1<H){if(x>0)gray[p+W-1]+=err*3/16;gray[p+W]+=err*5/16;if(x+1<W)gray[p+W+1]+=err/16}}draw1(out,pv);return out}
+async function renderPreview(){if(!pendingFile||uploading)return;statusEl.textContent='转换中...';sendBtn.disabled=true;try{pending=await convert(pendingFile,rotation,fitMode(),fmt());sendBtn.disabled=false;rotateBtn.disabled=false;statusEl.textContent=`已预览 ${pendingFmt==='bwry2bpp'?'2 BP 四色':'1 BP 黑白'} · ${fitMode()==='cover'?'Cover':'Contain'}${rotation?' · '+rotation+'°':''}，确认后点击发送`}catch(e){pending=null;statusEl.textContent='图片处理失败';sendBtn.disabled=true}}
+async function uploadBuffer(buf,mode,title){let url='/upload?format='+encodeURIComponent(mode);if(title)url+='&title='+encodeURIComponent(title);const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:buf});return r.json()}
+async function uploadBatch(files){uploading=true;pickBtn.disabled=true;sendBtn.disabled=true;rotateBtn.disabled=true;pending=null;pendingFile=null;rotation=0;updateRotateLabel();const mode=fmt(),fit=fitMode();let ok=0,fail=0;for(let i=0;i<files.length;i++){const f=files[i],idx=`${i+1}/${files.length}`;statusEl.textContent=`转换并上传 ${idx}...`;try{const buf=await convert(f,0,fit,mode);const j=await uploadBuffer(buf,mode,titleFromFile(f));if(j&&j.success){ok++}else{fail++}}catch(e){fail++}statusEl.textContent=fail?`已完成 ${idx}（成功 ${ok}，失败 ${fail}）`:`已完成 ${idx}`}statusEl.textContent=fail?`批量上传结束：成功 ${ok}/${files.length}，失败 ${fail}`:`批量上传完成：${ok}/${files.length} 张`;uploading=false;pickBtn.disabled=false;await loadPhotos()}
+pickBtn.onclick=()=>{if(!uploading)fileEl.click()};fileEl.onchange=async()=>{const files=Array.from(fileEl.files||[]);fileEl.value='';if(!files.length||uploading)return;if(files.length>1){await uploadBatch(files);return}pendingFile=files[0];rotation=0;updateRotateLabel();await renderPreview()};document.querySelectorAll('input[name=fmt],input[name=fit]').forEach(r=>r.onchange=()=>{if(pendingFile&&!uploading)renderPreview()});rotateBtn.onclick=()=>{if(!pendingFile||uploading)return;rotation=(rotation+90)%360;updateRotateLabel();renderPreview()};
+sendBtn.onclick=async()=>{if(!pending||uploading)return;uploading=true;pickBtn.disabled=true;sendBtn.disabled=true;rotateBtn.disabled=true;statusEl.textContent='上传中...';try{const j=await uploadBuffer(pending,pendingFmt,titleFromFile(pendingFile));statusEl.textContent=j.success?'已发送并保存':'失败: '+(j.error||'unknown');await loadPhotos()}catch(e){statusEl.textContent='网络错误'}uploading=false;pickBtn.disabled=false;sendBtn.disabled=!pending;rotateBtn.disabled=!pendingFile};
 async function loadBin(p,c){const b=new Uint8Array(await (await fetch('/photo?id='+encodeURIComponent(p.id),{cache:'no-store'})).arrayBuffer());(p.format==='bwry2bpp'||p.size>15000?draw2:draw1)(b,c)}
 function updateBatch(){batchBtn.disabled=selected.size===0}
 async function loadPhotos(){selected.clear();updateBatch();try{const j=await (await fetch('/photos',{cache:'no-store'})).json();items=j.photos||[];countEl.textContent=`${items.length} 张`;photosEl.innerHTML=items.length?'':'<div class="empty">暂无图片</div>';const thumbs=[];for(const p of items){const card=document.createElement('div');card.className='card';card.innerHTML=`<input class="check" type="checkbox"><span class="tag">${p.format==='bwry2bpp'?'2BP':'1BP'}</span><canvas class="thumb" width="400" height="300"></canvas><div class="meta"><div class="title">${p.title||p.id}</div><div class="body">${p.body||''}</div><div class="muted">${p.date||''} ${p.location||''}</div><div class="row" style="margin-top:5px"><button class="btn yellow show">展示</button><button class="btn secondary up">上移</button><button class="btn secondary down">下移</button></div></div>`;const c=card.querySelector('canvas'),ck=card.querySelector('input');ck.onclick=e=>{e.stopPropagation();ck.checked?selected.add(p.id):selected.delete(p.id);updateBatch()};card.querySelector('.show').onclick=e=>{e.stopPropagation();showPhoto(p.id)};card.querySelector('.up').onclick=e=>{e.stopPropagation();movePhoto(p.id,-1)};card.querySelector('.down').onclick=e=>{e.stopPropagation();movePhoto(p.id,1)};card.onclick=()=>openModal(p);photosEl.appendChild(card);thumbs.push([p,c])}for(const [p,c] of thumbs){await loadBin(p,c).catch(()=>{})}}catch(e){photosEl.innerHTML='<div class="empty">读取失败</div>'}}
@@ -136,6 +142,58 @@ void CopyJsonString(cJSON* root, const char* key, char* out, size_t out_size) {
     if (cJSON_IsString(item) && item->valuestring) {
         strlcpy(out, item->valuestring, out_size);
     }
+}
+
+int HexDigitValue(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+void DecodeUrlTitle(const char* encoded, char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!encoded || encoded[0] == '\0') return;
+
+    std::string decoded;
+    decoded.reserve(strlen(encoded));
+    for (size_t i = 0; encoded[i] != '\0'; ++i) {
+        unsigned char c = static_cast<unsigned char>(encoded[i]);
+        if (c == '%' && encoded[i + 1] != '\0' && encoded[i + 2] != '\0') {
+            const int hi = HexDigitValue(encoded[i + 1]);
+            const int lo = HexDigitValue(encoded[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                c = static_cast<unsigned char>((hi << 4) | lo);
+                i += 2;
+            }
+        } else if (c == '+') {
+            c = ' ';
+        }
+        if (c < 0x20 || c == 0x7F) {
+            c = ' ';
+        }
+        decoded.push_back(static_cast<char>(c));
+    }
+
+    size_t start = 0;
+    while (start < decoded.size() && decoded[start] == ' ') ++start;
+    size_t end = decoded.size();
+    while (end > start && decoded[end - 1] == ' ') --end;
+    if (end <= start) return;
+
+    std::string trimmed = decoded.substr(start, end - start);
+    const size_t max_len = out_size - 1;
+    size_t cut = trimmed.size();
+    if (cut > max_len) {
+        cut = max_len;
+        // Avoid splitting a multi-byte UTF-8 sequence across the truncation boundary.
+        while (cut > 0 && (static_cast<unsigned char>(trimmed[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+    }
+    memcpy(out, trimmed.data(), cut);
+    out[cut] = '\0';
 }
 
 struct DeferredControlRequest {
@@ -558,10 +616,21 @@ esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
     
     self->NotifyState(kReceivingImage, "Receiving image...");
 
-    char query[96] = {};
     char format[16] = {};
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        httpd_query_key_value(query, "format", format, sizeof(format));
+    char custom_title[PHOTO_TITLE_LEN] = {};
+    const size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0) {
+        const size_t cap = qlen > 1024 ? 1024 : qlen;
+        std::string query(cap + 1, '\0');
+        const esp_err_t qerr = httpd_req_get_url_query_str(req, &query[0], query.size());
+        if (qerr == ESP_OK || qerr == ESP_ERR_HTTPD_RESULT_TRUNC) {
+            httpd_query_key_value(query.c_str(), "format", format, sizeof(format));
+            std::string raw_title(cap + 1, '\0');
+            const esp_err_t terr = httpd_query_key_value(query.c_str(), "title", &raw_title[0], raw_title.size());
+            if (terr == ESP_OK || terr == ESP_ERR_HTTPD_RESULT_TRUNC) {
+                DecodeUrlTitle(raw_title.c_str(), custom_title, sizeof(custom_title));
+            }
+        }
     }
     const bool is_2bpp = strcmp(format, "bwry2bpp") == 0 || strcmp(format, "2bpp") == 0;
     const size_t expected_size = is_2bpp ? kImage2bppSize : kImage1bppSize;
@@ -604,9 +673,17 @@ esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
     const uint64_t ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
     snprintf(info.id, sizeof(info.id), "ap%011llu",
              static_cast<unsigned long long>(ms % 100000000000ULL));
-    snprintf(info.title, sizeof(info.title), is_2bpp ? "WiFi四色图片" : "WiFi黑白图片");
-    snprintf(info.location, sizeof(info.location), "WiFi AP");
-    snprintf(info.body, sizeof(info.body), is_2bpp ? "手机 WiFi 传图 · 2 BP 四色" : "手机 WiFi 传图 · 1 BP 黑白");
+    const bool is_lan = self && self->mode_ == TransferMode::kLan;
+    const char* default_title = is_lan
+        ? (is_2bpp ? "LAN四色图片" : "LAN黑白图片")
+        : (is_2bpp ? "WiFi四色图片" : "WiFi黑白图片");
+    snprintf(info.title, sizeof(info.title), "%s",
+             custom_title[0] != '\0' ? custom_title : default_title);
+    snprintf(info.location, sizeof(info.location), "%s", is_lan ? "LAN" : "WiFi AP");
+    snprintf(info.body, sizeof(info.body), "%s",
+             is_lan
+                 ? (is_2bpp ? "局域网传图 · 2 BP 四色" : "局域网传图 · 1 BP 黑白")
+                 : (is_2bpp ? "手机 WiFi 传图 · 2 BP 四色" : "手机 WiFi 传图 · 1 BP 黑白"));
     info.width = kScreenWidth;
     info.height = kScreenHeight;
     info.file_size = expected_size;
