@@ -70,9 +70,34 @@ public:
     void ShowDebugInfo();
     void SetFirmwareVersion(const char* version) { firmware_version_ = version; }
     void SetDeviceInfo(const char* mac, const char* chip) {
-        mac_address_ = mac;
-        chip_model_ = chip;
+        mac_address_ = mac ? mac : "";
+        chip_model_ = chip ? chip : "";
+        needs_full_refresh_ = true;
     }
+    void SetProductMetadata(const std::string& product_name,
+                            const std::string& model_name,
+                            const std::string& website) {
+        product_name_ = product_name;
+        model_name_ = model_name;
+        website_ = website;
+        needs_full_refresh_ = true;
+    }
+    void SetProductName(const std::string& product_name) {
+        product_name_ = product_name;
+        needs_full_refresh_ = true;
+    }
+    void SetModelName(const std::string& model_name) {
+        model_name_ = model_name;
+        needs_full_refresh_ = true;
+    }
+    void SetWebsite(const std::string& website) {
+        website_ = website;
+        needs_full_refresh_ = true;
+    }
+    const std::string& GetProductName() const { return product_name_; }
+    const std::string& GetModelName() const { return model_name_; }
+    const std::string& GetWebsite() const { return website_; }
+    const std::string& GetFirmwareVersion() const { return firmware_version_; }
     void ShowVolumeDialog(int volume);
     void SetVolumeDialogHandler(std::function<void(int, bool)> handler) {
         volume_dialog_handler_ = std::move(handler);
@@ -176,6 +201,16 @@ public:
         ota_dialog_handler_ = std::move(handler);
     }
 
+    // Reusable action confirmation modal (default selection: Cancel)
+    void ShowConfirmDialog(const std::string& title,
+                           const std::string& message,
+                           const std::string& confirm_label,
+                           std::function<void()> on_confirm,
+                           const std::string& cancel_label = "取消");
+    void HideConfirmDialog();
+    bool IsConfirmDialogShowing() const { return showing_confirm_dialog_; }
+    int GetConfirmDialogSelection() const { return confirm_dialog_selected_; }
+
 private:
     // Layout computed from Style constants
     int CalcItemHeight(const SettingsItemDef& item) const;
@@ -212,6 +247,7 @@ private:
     void RenderThemeDialog(uint8_t* fb, int width, int height);
     void RenderOtaDialog(uint8_t* fb, int width, int height);
     void RenderOtaConfirmDialog(uint8_t* fb, int width, int height);  // OTA 确认弹窗
+    void RenderConfirmDialog(uint8_t* fb, int width, int height);     // 通用操作确认弹窗
     void UpdateVolumeValue(int delta, bool commit);
 
     std::vector<SettingsItemDef> items_;
@@ -226,6 +262,9 @@ private:
     std::string firmware_version_;
     std::string mac_address_;
     std::string chip_model_;
+    std::string product_name_;
+    std::string model_name_;
+    std::string website_;
 
     // About dialog state
     bool showing_about_dialog_ = false;
@@ -276,6 +315,15 @@ private:
     bool showing_ota_confirm_dialog_ = false;
     int ota_confirm_selected_ = 0;  // 0=确认更新, 1=取消
     std::string ota_confirm_firmware_name_;  // 待更新的固件名称
+
+    // Reusable action confirmation modal state (0=取消, 1=确认)
+    bool showing_confirm_dialog_ = false;
+    int confirm_dialog_selected_ = 0;
+    std::string confirm_dialog_title_;
+    std::string confirm_dialog_message_;
+    std::string confirm_dialog_cancel_label_ = "取消";
+    std::string confirm_dialog_confirm_label_ = "确认";
+    std::function<void()> confirm_dialog_on_confirm_;
 
     const lv_font_t* font_ = nullptr;
     const lv_font_t* title_font_ = nullptr;

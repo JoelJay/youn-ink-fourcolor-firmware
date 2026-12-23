@@ -14,6 +14,7 @@
 #include <esp_sleep.h>
 #include <esp_sntp.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 
 #include <ctime>
@@ -25,10 +26,12 @@ constexpr char kSyncNamespace[] = "sync";
 constexpr char kSyncIntervalKey[] = "sync_interval";
 constexpr char kGalleryNamespace[] = "gallery";
 constexpr char kSlideshowIntervalKey[] = "slide_min";
-constexpr int kSettingsSlideshowIndex = 3;
-constexpr int kSettingsWifiIndex = 5;
-constexpr int kSettingsHttpServerIndex = 6;
-constexpr int kSettingsLanIpIndex = 7;
+constexpr int kSettingsSlideshowIndex = 1;
+constexpr int kSettingsWifiIndex = 3;
+constexpr int kSettingsHttpServerIndex = 4;
+constexpr int kSettingsLanIpIndex = 5;
+constexpr int64_t kManualSleepRefreshTimeoutUs = 15 * 1000 * 1000;
+constexpr int kManualSleepRefreshPollMs = 50;
 
 std::string FormatMinutesLabel(int minutes) {
     if (minutes <= 0) return "关闭";
@@ -168,9 +171,6 @@ void Application::Initialize() {
         rawdraw_ui_manager_->SetGallerySlideshowIntervalMinutes(slideshow_interval);
 
         std::vector<rawdraw::SettingsItemDef> items;
-        items.push_back({"系统", "", nullptr, rawdraw::SettingsItemType::Section, false});
-        items.push_back({"重启", "执行", nullptr, rawdraw::SettingsItemType::Action, false,
-                         []() { esp_restart(); }});
         items.push_back({"相册", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"轮播间隔", FormatMinutesLabel(slideshow_interval), nullptr,
                          rawdraw::SettingsItemType::Action, false,
@@ -198,6 +198,11 @@ void Application::Initialize() {
                              auto& wifi = WifiManager::GetInstance();
                              if (wifi_connected_.load(std::memory_order_acquire) || wifi.IsConnected()) {
                                  ESP_LOGI(kTag, "Wi-Fi setting toggled OFF");
+                                 {
+                                     std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                                     wifi_connecting_ = false;
+                                     lan_http_status_hint_.clear();
+                                 }
                                  if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsLanHttpServerRunning()) {
                                      rawdraw_ui_manager_->StopLanHttpServer();
                                      UpdateHttpServerSettingsItem(sr, false);
@@ -208,6 +213,10 @@ void Application::Initialize() {
                                  UpdateLanIpSettingsItem(sr, "");
                              } else {
                                  ESP_LOGI(kTag, "Wi-Fi setting toggled ON");
+                                 {
+                                     std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                                     wifi_connecting_ = true;
+                                 }
                                  UpdateWifiSettingsItem(sr, false, "连接中");
                                  wifi.StartStation();
                              }
@@ -218,6 +227,10 @@ void Application::Initialize() {
                              if (!rawdraw_ui_manager_) return;
                              if (rawdraw_ui_manager_->IsLanHttpServerRunning()) {
                                  ESP_LOGI(kTag, "LAN HTTP server toggled OFF");
+                                 {
+                                     std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                                     lan_http_status_hint_.clear();
+                                 }
                                  rawdraw_ui_manager_->StopLanHttpServer();
                                  UpdateHttpServerSettingsItem(sr, false);
                                  UpdateStatusBarForUi();
@@ -231,6 +244,10 @@ void Application::Initialize() {
                              auto& wifi = WifiManager::GetInstance();
                              if (!wifi_connected_.load(std::memory_order_acquire) && !wifi.IsConnected()) {
                                  ESP_LOGW(kTag, "LAN HTTP server requires WiFi connection");
+                                 {
+                                     std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                                     lan_http_status_hint_ = "需先连接WiFi";
+                                 }
                                  UpdateHttpServerSettingsItem(sr, false, "需先连接WiFi");
                                  UpdateStatusBarForUi();
                                  return;
@@ -238,9 +255,17 @@ void Application::Initialize() {
                              const std::string ip = wifi.GetIpAddress();
                              if (ip.empty()) {
                                  ESP_LOGW(kTag, "LAN HTTP server requires station IP");
+                                 {
+                                     std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                                     lan_http_status_hint_ = "等待IP";
+                                 }
                                  UpdateHttpServerSettingsItem(sr, false, "等待IP");
                                  UpdateStatusBarForUi();
                                  return;
+                             }
+                             {
+                                 std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                                 lan_http_status_hint_.clear();
                              }
                              const bool started = rawdraw_ui_manager_->StartLanHttpServer(ip);
                              ESP_LOGI(kTag, "LAN HTTP server toggled ON: started=%d url=http://%s/",
@@ -254,16 +279,32 @@ void Application::Initialize() {
                              UpdateStatusBarForUi();
                          }});
         items.push_back({"局域网IP", "未获取", nullptr, rawdraw::SettingsItemType::Normal, false});
+        items.push_back({"系统", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"省电模式", "手动进入", nullptr,
                          rawdraw::SettingsItemType::Action, false,
-                         [this]() {
-                             ESP_LOGI(kTag, "Manual sleep requested from settings");
-                             EnterManualSleep();
+                         [this, sr]() {
+                             ESP_LOGI(kTag, "Manual sleep confirmation opened from settings");
+                             sr->ShowConfirmDialog("确认省电模式?",
+                                                   "进入休眠后按 BOOT 唤醒",
+                                                   "确认进入",
+                                                   [this]() {
+                                                       ESP_LOGI(kTag, "Manual sleep confirmed from settings");
+                                                       EnterManualSleep();
+                                                   });
+                         }});
+        items.push_back({"重启", "执行", nullptr, rawdraw::SettingsItemType::Action, false,
+                         [sr]() {
+                             ESP_LOGI(kTag, "Restart confirmation opened from settings");
+                             sr->ShowConfirmDialog("确认重启?",
+                                                   "设备将立即重启",
+                                                   "确认重启",
+                                                   []() { esp_restart(); });
                          }});
         items.push_back({"关于", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"固件", PROJECT_VER, nullptr, rawdraw::SettingsItemType::Normal, false});
         sr->SetItems(items);
         sr->SetFirmwareVersion("v" PROJECT_VER);
+        sr->SetProductMetadata("Youn Ink", "ZecTrix S3 4.2", "github.com/JoelJay");
 
         uint8_t mac_bytes[6] = {};
         esp_read_mac(mac_bytes, ESP_MAC_WIFI_STA);
@@ -288,6 +329,11 @@ void Application::Initialize() {
         switch (event) {
             case NetworkEvent::Connected:
                 ESP_LOGI(kTag, "WiFi connected: %s", data.c_str());
+                {
+                    std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                    wifi_connecting_ = false;
+                    lan_http_status_hint_.clear();
+                }
                 wifi_connected_.store(true, std::memory_order_release);
                 StartSntpClockSyncOnce();
                 if (rawdraw_ui_manager_ && !rawdraw_ui_manager_->IsLanHttpServerRunning()) {
@@ -313,6 +359,10 @@ void Application::Initialize() {
                 break;
             case NetworkEvent::Disconnected:
                 ESP_LOGI(kTag, "WiFi disconnected");
+                {
+                    std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                    wifi_connecting_ = false;
+                }
                 wifi_connected_.store(false, std::memory_order_release);
                 if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsLanHttpServerRunning()) {
                     rawdraw_ui_manager_->StopLanHttpServer();
@@ -326,6 +376,11 @@ void Application::Initialize() {
                 break;
             case NetworkEvent::WifiConfigModeEnter:
                 ESP_LOGI(kTag, "WiFi config mode entered: %s", data.c_str());
+                {
+                    std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                    wifi_connecting_ = false;
+                    lan_http_status_hint_.clear();
+                }
                 wifi_connected_.store(false, std::memory_order_release);
                 if (rawdraw_ui_manager_) {
                     auto& wifi = WifiManager::GetInstance();
@@ -351,6 +406,10 @@ void Application::Initialize() {
             case NetworkEvent::ModemErrorRegDenied:
             case NetworkEvent::ModemErrorInitFailed:
             case NetworkEvent::ModemErrorTimeout:
+                {
+                    std::lock_guard<std::mutex> lock(settings_status_mutex_);
+                    wifi_connecting_ = false;
+                }
                 wifi_connected_.store(false, std::memory_order_release);
                 UpdateStatusBarForUi();
                 break;
@@ -384,6 +443,12 @@ void Application::OnUpLongPress() {
     NoteButtonActivity();
     if (rawdraw_ui_manager_ &&
         rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings) {
+        if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer();
+            sr && sr->IsConfirmDialogShowing()) {
+            ESP_LOGI(kTag, "UP long press - canceling settings confirm modal");
+            rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kUpLongPress});
+            return;
+        }
         ESP_LOGI(kTag, "UP long press - leaving settings");
         rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
     }
@@ -438,6 +503,11 @@ void Application::NoteButtonActivity() {
 void Application::EnterWifiConfigMode() {
     if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsLanHttpServerRunning()) {
         rawdraw_ui_manager_->StopLanHttpServer();
+    }
+    {
+        std::lock_guard<std::mutex> lock(settings_status_mutex_);
+        wifi_connecting_ = false;
+        lan_http_status_hint_.clear();
     }
     wifi_connected_.store(false, std::memory_order_release);
     ESP_LOGI(kTag, "Entering WiFi config mode by long press");
@@ -518,13 +588,31 @@ void Application::EnterManualSleep() {
         esp_timer_stop(sleep_timer_);
     }
     if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsHttpServerRunning()) {
-        rawdraw_ui_manager_->StopApTransferMode();
+        rawdraw_ui_manager_->StopAllHttpServers();
+    }
+    {
+        std::lock_guard<std::mutex> lock(settings_status_mutex_);
+        wifi_connecting_ = false;
+        lan_http_status_hint_.clear();
     }
     wifi_connected_.store(false, std::memory_order_release);
     esp_wifi_disconnect();
     esp_wifi_stop();
-    UpdateStatusBarForUi();
-    vTaskDelay(pdMS_TO_TICKS(300));
+    if (rawdraw_ui_manager_) {
+        rawdraw_ui_manager_->ShowSleepNoticeScreen("省电模式", "设备已进入休眠", "按 BOOT 键唤醒");
+        const int64_t wait_start_us = esp_timer_get_time();
+        while (rawdraw_ui_manager_->IsDisplayRefreshPending()) {
+            const int64_t elapsed_us = esp_timer_get_time() - wait_start_us;
+            if (elapsed_us >= kManualSleepRefreshTimeoutUs) {
+                ESP_LOGW(kTag, "Manual sleep EPD refresh timed out after %lld ms",
+                         static_cast<long long>(elapsed_us / 1000));
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(kManualSleepRefreshPollMs));
+        }
+        ESP_LOGI(kTag, "Manual sleep EPD refresh wait finished in %lld ms",
+                 static_cast<long long>((esp_timer_get_time() - wait_start_us) / 1000));
+    }
     esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
     esp_deep_sleep_start();
 }
@@ -587,14 +675,21 @@ void Application::UpdateStatusBarForUi() {
         data.battery_level = battery_level;
         data.battery_charging = charging;
         rawdraw_ui_manager_->UpdateStatusBar(data);
-        UpdateWifiSettingsItem(rawdraw_ui_manager_->GetSettingsRenderer(), wifi_connected);
+        bool wifi_connecting = false;
+        std::string lan_http_status_hint;
+        {
+            std::lock_guard<std::mutex> lock(settings_status_mutex_);
+            wifi_connecting = wifi_connecting_;
+            lan_http_status_hint = lan_http_status_hint_;
+        }
+        const char* wifi_status_text = (!wifi_connected && wifi_connecting) ? "连接中" : nullptr;
+        UpdateWifiSettingsItem(rawdraw_ui_manager_->GetSettingsRenderer(), wifi_connected, wifi_status_text);
         const std::string lan_ip = wifi_connected ? WifiManager::GetInstance().GetIpAddress() : "";
         UpdateLanIpSettingsItem(rawdraw_ui_manager_->GetSettingsRenderer(), lan_ip);
+        const bool lan_running = rawdraw_ui_manager_->IsLanHttpServerRunning();
         UpdateHttpServerSettingsItem(rawdraw_ui_manager_->GetSettingsRenderer(),
-                                     rawdraw_ui_manager_->IsLanHttpServerRunning(),
-                                     rawdraw_ui_manager_->IsLanHttpServerRunning()
-                                         ? lan_ip
-                                         : "");
+                                     lan_running,
+                                     lan_running ? lan_ip : lan_http_status_hint);
         rawdraw_ui_manager_->RequestActivePageRefresh();
     }
     return;

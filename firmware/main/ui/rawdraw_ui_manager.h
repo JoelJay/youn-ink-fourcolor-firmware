@@ -202,6 +202,10 @@ public:
                             const std::string& url);
     bool StartLanHttpServer(const std::string& ip_address);
     void StopLanHttpServer();
+    void StopAllHttpServers();
+    void ShowSleepNoticeScreen(const std::string& title = "省电模式",
+                               const std::string& message = "设备已进入休眠",
+                               const std::string& hint = "按 BOOT 键唤醒");
 
     /**
      * @brief Render everything to the framebuffer
