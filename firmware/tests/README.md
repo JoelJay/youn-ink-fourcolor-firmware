@@ -1,6 +1,18 @@
-# Wi-Fi provisioning regression checks
+# Host regression checks
 
 From `firmware/`, run the host tests without ESP-IDF:
+
+## Photo gallery renderer
+
+```sh
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I tests/stubs -I main -I main/rawdraw -I main/ui/renderers/rawdraw \
+  tests/photo_gallery_test.cc main/ui/renderers/rawdraw/photo_gallery.cc \
+  -o /tmp/photo_gallery_test
+/tmp/photo_gallery_test
+```
+
+## Wi-Fi provisioning
 
 ```sh
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \

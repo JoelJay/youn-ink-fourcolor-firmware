@@ -78,7 +78,7 @@ static void apply_default_metadata(PhotoInfo* info) {
         format_epoch_date(strtoull(info->date, nullptr, 10), info->date, sizeof(info->date));
     }
     if (info->location[0] == '\0') {
-        strlcpy(info->location, "未知地点", sizeof(info->location));
+        strlcpy(info->location, PHOTO_DEFAULT_LOCATION, sizeof(info->location));
     }
     if (info->body[0] == '\0') {
         strlcpy(info->body, "暂无文案", sizeof(info->body));

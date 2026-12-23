@@ -17,6 +17,7 @@
 #include "common/photo_storage.h"
 #include "page_renderer.h"
 #include "rawdraw/style.h"
+#include <ctime>
 #include <vector>
 #include <string>
 
@@ -29,6 +30,10 @@ class PhotoGalleryRenderer : public PageRenderer {
 public:
     PhotoGalleryRenderer();
     ~PhotoGalleryRenderer() override;
+
+    // Layout and badge helpers
+    static int ComputeMaxBodyLines(int body_start_y, int meta_y, int line_step);
+    static const char* SelectBadgeText(const char* entry_date, const struct tm* now_tm);
 
     // PageRenderer interface
     void Init(int width, int height) override;
