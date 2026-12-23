@@ -15,6 +15,7 @@
 #include "rawdraw/font_engine.h"  // for fa_settings_16 font
 #include "components/78__xiaozhi-fonts/include/fa_settings.h"  // for icon macros
 #include "lvgl.h"
+#include "common/slideshow_sleep_policy.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -353,7 +354,7 @@ RawDrawUiManager::~RawDrawUiManager() {
 // Initialization
 // ============================================================
 
-void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb) {
+void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb, bool render_initial_frame) {
     if (!lcd) {
         ESP_LOGE(kTag, "LCD display pointer is null");
         return;
@@ -420,20 +421,22 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb) {
     }
     ArmGallerySlideshowTimer();
 
-    // Clear and render initial frame
-    auto* fb = lcd_->GetFramebuffer();
-    if (fb) {
-        // Lock for thread safety
-        auto* mutex = lcd_->GetMutex();
-        if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+    // Clear and render initial frame unless caller will restore RTC state first
+    if (render_initial_frame) {
+        auto* fb = lcd_->GetFramebuffer();
+        if (fb) {
+            // Lock for thread safety
+            auto* mutex = lcd_->GetMutex();
+            if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
 
-        rawdraw::Clear(fb, width_, height_);
-        RenderAll(fb, width_, height_);
+            rawdraw::Clear(fb, width_, height_);
+            RenderAll(fb, width_, height_);
 
-        if (mutex) xSemaphoreGive(mutex);
+            if (mutex) xSemaphoreGive(mutex);
 
-        // Trigger initial full refresh
-        TriggerRefresh(true);
+            // Trigger initial full refresh
+            TriggerRefresh(true);
+        }
     }
 
     ESP_LOGI(kTag, "RawDraw UI Manager initialized: %dx%d, page=%s",
@@ -1009,11 +1012,6 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
     }
     const int left_safe = date_x + date_w + 8;
 
-    const char* time_str = rawdraw::Clock::GetTimeString();
-    if (time_str == nullptr || time_str[0] == '\0') {
-        time_str = "--:--";
-    }
-
     const int battery_slot_w = 30;
     int right_x = width - padding;
     if (status_bar_data_.battery_level >= 0) {
@@ -1026,10 +1024,17 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
         right_x = battery_x - 8;
     }
 
-    // Time on right side
-    const int clock_w = MiniTimeWidth(time_str);
-    DrawMiniTimeText(fb, width, right_x - clock_w, center_y - 5, time_str, accent_style.fg);
-    right_x = right_x - clock_w - 6;
+    // Time on right side (only rendered when minute clock refresh is enabled;
+    // otherwise omit the stale HH:MM clock and reclaim its width for the title).
+    if (kEnableMinuteClockRefresh) {
+        const char* time_str = rawdraw::Clock::GetTimeString();
+        if (time_str == nullptr || time_str[0] == '\0') {
+            time_str = "--:--";
+        }
+        const int clock_w = MiniTimeWidth(time_str);
+        DrawMiniTimeText(fb, width, right_x - clock_w, center_y - 5, time_str, accent_style.fg);
+        right_x = right_x - clock_w - 6;
+    }
 
     const char* title = !status_bar_data_.central_text.empty()
         ? status_bar_data_.central_text.c_str()
@@ -1362,17 +1367,22 @@ void RawDrawUiManager::OnGallerySlideshowTimer(void* arg) {
 
 bool RawDrawUiManager::AdvanceGallerySlideshow() {
     ArmGallerySlideshowTimer();
-    if (current_page_ != RawDrawPageId::Gallery || !photo_gallery_renderer_) {
+    if (!photo_gallery_renderer_) {
         return false;
     }
-    if (!photo_gallery_renderer_->IsFullscreenMode() ||
-        photo_gallery_renderer_->IsDeleteDialogOpen()) {
+    if (!slideshow_policy::CanAdvanceGallerySlideshow(
+            current_page_ == RawDrawPageId::Gallery,
+            photo_gallery_renderer_->IsDeleteDialogOpen(),
+            photo_gallery_renderer_->GetPhotoCount())) {
         return false;
     }
     if (!photo_gallery_renderer_->SelectNext(true)) {
         return false;
     }
-    ESP_LOGI(kTag, "Gallery fullscreen slideshow advanced");
+    ESP_LOGI(kTag, "Gallery slideshow advanced (mode=%s, index=%d/%d)",
+             photo_gallery_renderer_->IsFullscreenMode() ? "fullscreen" : "memory_card",
+             photo_gallery_renderer_->GetSelectedIndex() + 1,
+             photo_gallery_renderer_->GetPhotoCount());
     RefreshActivePage(false);
     return true;
 }

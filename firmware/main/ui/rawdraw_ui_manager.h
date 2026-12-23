@@ -130,7 +130,7 @@ public:
      * @param lcd Pointer to CustomLcdDisplay for framebuffer access
      * @param refresh_cb Optional callback to trigger EPD refresh after rendering
      */
-    void Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb = nullptr);
+    void Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb = nullptr, bool render_initial_frame = true);
     void SetPageSwitchCallback(PageSwitchCallback callback) { page_switch_cb_ = std::move(callback); }
 
     /**
@@ -194,6 +194,11 @@ public:
     }
     bool IsHttpServerRunning() const {
         return ap_transfer_server_ && ap_transfer_server_->IsRunning();
+    }
+    int64_t GetLanHttpLastActivityUs() const {
+        return (ap_transfer_server_ && ap_transfer_server_->IsRunning() && ap_transfer_server_->IsLanMode())
+            ? ap_transfer_server_->GetLastHttpActivityUs()
+            : 0;
     }
     void StartApTransferMode();
     void StopApTransferMode();
@@ -362,6 +367,7 @@ public:
     void RequestActivePageRefresh();
     void SetGallerySlideshowIntervalMinutes(int minutes);
     int GetGallerySlideshowIntervalMinutes() const { return gallery_slideshow_interval_minutes_; }
+    bool AdvanceGallerySlideshow();
     bool ShowPhotoById(const std::string& photo_id);
 
     /**
@@ -493,7 +499,6 @@ private:
     static void OnTransientRefreshTimer(void* arg);
     static void OnGallerySlideshowTimer(void* arg);
     void ArmGallerySlideshowTimer();
-    bool AdvanceGallerySlideshow();
     void DrawGlobalPageFrame(uint8_t* fb, int width, int height);
     void DrawQuickSwitchOverlay(uint8_t* fb, int width, int height);
     bool HandleQuickSwitchInput(const rawdraw::ButtonEvent& event);

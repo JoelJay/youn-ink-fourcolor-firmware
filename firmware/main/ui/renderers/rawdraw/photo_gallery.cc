@@ -304,6 +304,18 @@ void PhotoGalleryRenderer::EnterFullscreenMode() {
     LoadPhotoData(selected_index_);
 }
 
+void PhotoGalleryRenderer::SetDisplayMode(DisplayMode mode) {
+    showing_delete_dialog_ = false;
+    if (mode == kFullscreenMode && !photo_ids_.empty()) {
+        mode_ = kFullscreenMode;
+        ClampSelection();
+        LoadPhotoData(selected_index_);
+    } else {
+        mode_ = kMemoryCardMode;
+    }
+    needs_full_refresh_ = true;
+}
+
 bool PhotoGalleryRenderer::SelectNext(bool wrap) {
     const int count = GetPhotoCount();
     if (count <= 1) return false;

@@ -4,19 +4,26 @@
 #include "boards/zectrix-s3-epaper-4.2/config.h"
 #include "board.h"
 #include "common/photo_storage.h"
+#include "common/slideshow_sleep_policy.h"
 #include "display.h"
 #include "settings.h"
 #include "ui/rawdraw_ui_manager.h"
 #include "wifi_manager.h"
 
+#include <driver/gpio.h>
+#include <esp_attr.h>
 #include <esp_mac.h>
 #include <esp_log.h>
 #include <esp_sleep.h>
 #include <esp_sntp.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 
 #include <ctime>
+
+// Persists gallery photo index, view mode, and slideshow sync progress across deep sleep.
+static RTC_DATA_ATTR slideshow_policy::RtcSlideshowState s_rtc_slideshow_state = {};
 
 namespace {
 
@@ -107,6 +114,23 @@ bool IsLocalHttpServiceRunning(const ui::RawDrawUiManager* manager) {
     return manager != nullptr && manager->IsHttpServerRunning();
 }
 
+int ReadSyncIntervalMinutes() {
+    Settings nvs(kSyncNamespace, false);
+    return nvs.GetInt(kSyncIntervalKey, 30);
+}
+
+bool IsChargingSleepBlocked() {
+#if CHARGE_GPIO_AFFECT_SLEEP
+    int battery_level = -1;
+    bool charging = false;
+    bool discharging = false;
+    Board::GetInstance().GetBatteryLevel(battery_level, charging, discharging);
+    return charging;
+#else
+    return false;
+#endif
+}
+
 }  // namespace
 
 Application::Application() = default;
@@ -145,6 +169,15 @@ void Application::Initialize() {
         ESP_LOGW(kTag, "Photo storage init failed");
     }
 
+    const esp_reset_reason_t reset_reason = esp_reset_reason();
+    const esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
+    const bool is_deep_sleep_wake = (reset_reason == ESP_RST_DEEPSLEEP);
+    const bool is_timer_wake = is_deep_sleep_wake && (wakeup_cause == ESP_SLEEP_WAKEUP_TIMER);
+    const bool is_ext0_wake = is_deep_sleep_wake && (wakeup_cause == ESP_SLEEP_WAKEUP_EXT0);
+    ESP_LOGI(kTag, "Boot wake info: reset_reason=%d wakeup_cause=%d timer=%d ext0=%d",
+             static_cast<int>(reset_reason), static_cast<int>(wakeup_cause),
+             is_timer_wake ? 1 : 0, is_ext0_wake ? 1 : 0);
+
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
     rawdraw_ui_manager_ = std::make_unique<ui::RawDrawUiManager>();
     rawdraw_ui_manager_->Init(lcd, [lcd](const rawdraw::Rect&, bool urgent) {
@@ -153,16 +186,17 @@ void Application::Initialize() {
         } else {
             lcd->RequestUrgentRefresh();
         }
-    });
+    }, !is_deep_sleep_wake);
 
+    int slideshow_interval = 5;
     if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
         Settings gallery_nvs(kGalleryNamespace, false);
-        int slideshow_interval = gallery_nvs.GetInt(kSlideshowIntervalKey, 5);
+        slideshow_interval = gallery_nvs.GetInt(kSlideshowIntervalKey, 5);
         if (slideshow_interval != 0 && slideshow_interval != 5 &&
             slideshow_interval != 10 && slideshow_interval != 30) {
             slideshow_interval = 5;
         }
-        ESP_LOGI(kTag, "Startup gallery fullscreen slideshow: %s, interval=%s",
+        ESP_LOGI(kTag, "Startup gallery slideshow: %s, interval=%s",
                  FormatMinutesLogLabel(slideshow_interval),
                  FormatMinutesLabel(slideshow_interval).c_str());
         rawdraw_ui_manager_->SetGallerySlideshowIntervalMinutes(slideshow_interval);
@@ -182,15 +216,9 @@ void Application::Initialize() {
                              if (rawdraw_ui_manager_) {
                                  rawdraw_ui_manager_->SetGallerySlideshowIntervalMinutes(next);
                              }
-                             if (next > 0 && sleep_timer_ != nullptr) {
-                                 esp_timer_stop(sleep_timer_);
-                                 ESP_LOGI(kTag, "Sync sleep timer paused while gallery slideshow is enabled");
-                             } else if (next <= 0 &&
-                                        (wifi_connected_.load(std::memory_order_acquire) ||
-                                         WifiManager::GetInstance().IsConnected())) {
-                                 ArmSyncSleepTimer();
-                             }
+                             SaveGalleryStateToRtc();
                              sr->UpdateItem(kSettingsSlideshowIndex, FormatMinutesLabel(next));
+                             ArmSyncSleepTimer();
                          }});
         items.push_back({"网络", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"Wi-Fi", "未连接", nullptr, rawdraw::SettingsItemType::Checkbox, false,
@@ -219,12 +247,10 @@ void Application::Initialize() {
                              if (rawdraw_ui_manager_->IsLanHttpServerRunning()) {
                                  ESP_LOGI(kTag, "LAN HTTP server toggled OFF");
                                  rawdraw_ui_manager_->StopLanHttpServer();
+                                 lan_http_was_running_ = false;
                                  UpdateHttpServerSettingsItem(sr, false);
                                  UpdateStatusBarForUi();
-                                 if (wifi_connected_.load(std::memory_order_acquire) ||
-                                     WifiManager::GetInstance().IsConnected()) {
-                                     ArmSyncSleepTimer();
-                                 }
+                                 ArmSyncSleepTimer();
                                  return;
                              }
 
@@ -245,9 +271,13 @@ void Application::Initialize() {
                              const bool started = rawdraw_ui_manager_->StartLanHttpServer(ip);
                              ESP_LOGI(kTag, "LAN HTTP server toggled ON: started=%d url=http://%s/",
                                       started ? 1 : 0, ip.c_str());
-                             if (started && sleep_timer_ != nullptr) {
-                                 esp_timer_stop(sleep_timer_);
-                                 ESP_LOGI(kTag, "Sync sleep timer paused while LAN HTTP server is running");
+                             if (started) {
+                                 lan_http_was_running_ = true;
+                                 scheduled_sleep_pending_.store(false, std::memory_order_release);
+                                 if (sleep_timer_ != nullptr) {
+                                     esp_timer_stop(sleep_timer_);
+                                     ESP_LOGI(kTag, "Sync sleep timer paused while LAN HTTP server is running");
+                                 }
                              }
                              UpdateHttpServerSettingsItem(sr, started, started ? ip : "");
                              UpdateLanIpSettingsItem(sr, started ? ip : WifiManager::GetInstance().GetIpAddress());
@@ -275,31 +305,32 @@ void Application::Initialize() {
     }
 
     ESP_LOGI(kTag, "Rawdraw gallery UI initialized");
-    if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
-        ESP_LOGI(kTag, "Wake from deep sleep: flash activity LED and refresh UI");
-        board.FlashActivityLed();
-        if (rawdraw_ui_manager_) {
-            rawdraw_ui_manager_->RequestActivePageRefresh();
-        }
+
+    slideshow_policy::WakeActionInput wake_input;
+    wake_input.is_deep_sleep_wake = is_deep_sleep_wake;
+    wake_input.is_timer_wake = is_timer_wake;
+    wake_input.is_ext0_wake = is_ext0_wake;
+    wake_input.sync_interval_min = ReadSyncIntervalMinutes();
+    wake_input.slideshow_interval_min = slideshow_interval;
+    const auto wake_action = slideshow_policy::EvaluateWakeAction(wake_input, s_rtc_slideshow_state);
+
+    if (wake_action.restore_rtc_gallery_state) {
+        RestoreGalleryStateFromRtc();
     }
 
     // Set up WiFi status callback to update StatusBar
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
         switch (event) {
-            case NetworkEvent::Connected:
+            case NetworkEvent::Connected: {
                 ESP_LOGI(kTag, "WiFi connected: %s", data.c_str());
                 wifi_connected_.store(true, std::memory_order_release);
                 StartSntpClockSyncOnce();
-                if (rawdraw_ui_manager_ && !rawdraw_ui_manager_->IsLanHttpServerRunning()) {
+                if (rawdraw_ui_manager_) {
                     const std::string ip = data.empty() ? WifiManager::GetInstance().GetIpAddress() : data;
-                    if (!ip.empty()) {
-                        const bool started = rawdraw_ui_manager_->StartLanHttpServer(ip);
-                        ESP_LOGI(kTag, "LAN HTTP server auto-start after WiFi: started=%d url=http://%s/",
-                                 started ? 1 : 0, ip.c_str());
-                        if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
-                            UpdateHttpServerSettingsItem(sr, started, started ? ip : "");
-                            UpdateLanIpSettingsItem(sr, ip);
-                        }
+                    if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
+                        const bool lan_running = rawdraw_ui_manager_->IsLanHttpServerRunning();
+                        UpdateHttpServerSettingsItem(sr, lan_running, lan_running ? ip : "");
+                        UpdateLanIpSettingsItem(sr, ip);
                     }
                 }
                 if (rawdraw_ui_manager_ &&
@@ -311,11 +342,13 @@ void Application::Initialize() {
                 UpdateStatusBarForUi();
                 ArmSyncSleepTimer();
                 break;
+            }
             case NetworkEvent::Disconnected:
                 ESP_LOGI(kTag, "WiFi disconnected");
                 wifi_connected_.store(false, std::memory_order_release);
                 if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsLanHttpServerRunning()) {
                     rawdraw_ui_manager_->StopLanHttpServer();
+                    lan_http_was_running_ = false;
                 }
                 UpdateStatusBarForUi();
                 break;
@@ -357,14 +390,50 @@ void Application::Initialize() {
         }
     });
 
-    // Start network (non-blocking, WiFi connects asynchronously)
-    board.RequestNetwork();
-
     SetDeviceState(kDeviceStateIdle);
+
+    if (wake_action.advance_slideshow_on_boot) {
+        ESP_LOGI(kTag, "Timer wake from deep sleep (sync_due=%d): advancing gallery slideshow",
+                 wake_action.sync_due ? 1 : 0);
+        const bool advanced = rawdraw_ui_manager_ && rawdraw_ui_manager_->AdvanceGallerySlideshow();
+        if (!advanced && wake_action.start_wifi_on_boot && rawdraw_ui_manager_) {
+            rawdraw_ui_manager_->RequestActivePageRefresh();
+        }
+        if (wake_action.start_wifi_on_boot) {
+            EnsureNetworkStarted();
+            ArmSyncSleepTimer();
+            return;
+        }
+
+        // Timer-only slideshow wake: skip Wi-Fi, wait for panel refresh, and sleep again.
+        WaitForDisplayRefreshComplete();
+        if (!user_interacted_.load(std::memory_order_acquire) && !IsChargingSleepBlocked()) {
+            EnterScheduledSleep();
+            return;
+        }
+        if (user_interacted_.load(std::memory_order_acquire)) {
+            EnsureNetworkStarted();
+        }
+        ArmSyncSleepTimer();
+        return;
+    }
+
+    if (is_deep_sleep_wake) {
+        ESP_LOGI(kTag, "Interactive wake from deep sleep: flash activity LED and refresh restored UI");
+        board.FlashActivityLed();
+        if (rawdraw_ui_manager_) {
+            rawdraw_ui_manager_->RequestActivePageRefresh();
+        }
+    }
+
+    // Start network (non-blocking, WiFi connects asynchronously) and arm idle sleep timer
+    EnsureNetworkStarted();
+    ArmSyncSleepTimer();
 }
 
 void Application::OnUpClick() {
     ESP_LOGI(kTag, "UP click");
+    ResetIdleSleepTimer();
     Board::GetInstance().FlashActivityLed();
     if (rawdraw_ui_manager_) {
         rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kUpClick});
@@ -373,6 +442,7 @@ void Application::OnUpClick() {
 
 void Application::OnDownClick() {
     ESP_LOGI(kTag, "DOWN click");
+    ResetIdleSleepTimer();
     Board::GetInstance().FlashActivityLed();
     if (rawdraw_ui_manager_) {
         rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kDownClick});
@@ -406,6 +476,7 @@ void Application::OnWifiConfigComboLongPress() {
 
 void Application::OnBootClick() {
     ESP_LOGI(kTag, "BOOT click");
+    ResetIdleSleepTimer();
     Board::GetInstance().FlashActivityLed();
     if (rawdraw_ui_manager_) {
         rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kBootClick});
@@ -429,15 +500,130 @@ void Application::OnBootLongPress() {
 }
 
 void Application::NoteButtonActivity() {
+    ResetIdleSleepTimer();
     Board::GetInstance().FlashActivityLed();
     if (rawdraw_ui_manager_) {
         rawdraw_ui_manager_->RequestActivePageRefresh();
     }
 }
 
+void Application::ResetIdleSleepTimer() {
+    user_interacted_.store(true, std::memory_order_release);
+    scheduled_sleep_pending_.store(false, std::memory_order_release);
+    EnsureNetworkStarted();
+    ArmSyncSleepTimer();
+}
+
+void Application::EnsureNetworkStarted() {
+    if (!network_requested_.exchange(true, std::memory_order_acq_rel)) {
+        Board::GetInstance().RequestNetwork();
+    }
+}
+
+void Application::SaveGalleryStateToRtc() {
+    int selected_index = 0;
+    slideshow_policy::GalleryViewMode mode = slideshow_policy::GalleryViewMode::kMemoryCard;
+    int slideshow_interval = 0;
+    if (rawdraw_ui_manager_) {
+        slideshow_interval = rawdraw_ui_manager_->GetGallerySlideshowIntervalMinutes();
+        if (auto* gallery = rawdraw_ui_manager_->GetPhotoGalleryRenderer()) {
+            selected_index = gallery->GetSelectedIndex();
+            mode = gallery->IsFullscreenMode()
+                ? slideshow_policy::GalleryViewMode::kFullscreen
+                : slideshow_policy::GalleryViewMode::kMemoryCard;
+        }
+    }
+    slideshow_policy::SaveRtcSlideshowState(s_rtc_slideshow_state,
+                                            selected_index,
+                                            mode,
+                                            slideshow_interval);
+    ESP_LOGI(kTag, "Saved gallery RTC state: index=%d mode=%s slide_min=%d sync_min=%d wakes=%u",
+             static_cast<int>(s_rtc_slideshow_state.selected_photo_index),
+             mode == slideshow_policy::GalleryViewMode::kFullscreen ? "fullscreen" : "memory_card",
+             static_cast<int>(s_rtc_slideshow_state.slideshow_interval_min),
+             static_cast<int>(s_rtc_slideshow_state.minutes_since_sync),
+             static_cast<unsigned>(s_rtc_slideshow_state.slideshow_wake_count));
+}
+
+bool Application::RestoreGalleryStateFromRtc() {
+    if (!rawdraw_ui_manager_) {
+        return false;
+    }
+    auto* gallery = rawdraw_ui_manager_->GetPhotoGalleryRenderer();
+    if (!gallery) {
+        return false;
+    }
+    const auto restored = slideshow_policy::RestoreRtcSlideshowState(
+        s_rtc_slideshow_state, gallery->GetPhotoCount());
+    if (!restored.valid) {
+        return false;
+    }
+    gallery->SetSelectedIndex(restored.selected_photo_index);
+    gallery->SetDisplayMode(restored.mode == slideshow_policy::GalleryViewMode::kFullscreen
+        ? rawdraw::PhotoGalleryRenderer::kFullscreenMode
+        : rawdraw::PhotoGalleryRenderer::kMemoryCardMode);
+    ESP_LOGI(kTag, "Restored gallery RTC state: index=%d/%d mode=%s",
+             restored.selected_photo_index,
+             gallery->GetPhotoCount(),
+             restored.mode == slideshow_policy::GalleryViewMode::kFullscreen ? "fullscreen" : "memory_card");
+    return true;
+}
+
+void Application::WaitForDisplayRefreshComplete(uint32_t timeout_ms) {
+    const int64_t start_us = esp_timer_get_time();
+    const int64_t timeout_us = static_cast<int64_t>(timeout_ms) * 1000LL;
+    bool waited = false;
+    while (true) {
+        const bool pending = rawdraw_ui_manager_ && rawdraw_ui_manager_->IsDisplayRefreshPending();
+        const bool epd_busy = (gpio_get_level(static_cast<gpio_num_t>(EPD_BUSY_PIN)) == 0);
+        if (!pending && !epd_busy) {
+            break;
+        }
+        waited = true;
+        if ((esp_timer_get_time() - start_us) >= timeout_us) {
+            ESP_LOGW(kTag, "Timed out waiting for e-paper refresh before deep sleep (%u ms)",
+                     static_cast<unsigned>(timeout_ms));
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (waited) {
+        ESP_LOGI(kTag, "E-paper refresh completed in %lld ms",
+                 static_cast<long long>((esp_timer_get_time() - start_us) / 1000LL));
+    }
+}
+
+void Application::CheckLanHttpServerIdleTimeout() {
+    if (!rawdraw_ui_manager_) {
+        return;
+    }
+    const bool lan_running = rawdraw_ui_manager_->IsLanHttpServerRunning();
+    if (!lan_running) {
+        if (lan_http_was_running_) {
+            lan_http_was_running_ = false;
+            ESP_LOGI(kTag, "LAN HTTP server stopped; refreshing UI and re-arming sleep timer");
+            UpdateStatusBarForUi();
+            ArmSyncSleepTimer();
+        }
+        return;
+    }
+
+    lan_http_was_running_ = true;
+    const int64_t last_activity_us = rawdraw_ui_manager_->GetLanHttpLastActivityUs();
+    if (slideshow_policy::IsLanHttpServerIdleExpired(last_activity_us, esp_timer_get_time())) {
+        ESP_LOGI(kTag, "LAN HTTP server idle timeout (%lld ms); stopping server and resuming deep sleep",
+                 static_cast<long long>(slideshow_policy::kLanHttpIdleTimeoutMs));
+        rawdraw_ui_manager_->StopLanHttpServer();
+        lan_http_was_running_ = false;
+        UpdateStatusBarForUi();
+        ArmSyncSleepTimer();
+    }
+}
+
 void Application::EnterWifiConfigMode() {
     if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsLanHttpServerRunning()) {
         rawdraw_ui_manager_->StopLanHttpServer();
+        lan_http_was_running_ = false;
     }
     wifi_connected_.store(false, std::memory_order_release);
     ESP_LOGI(kTag, "Entering WiFi config mode by long press");
@@ -449,35 +635,42 @@ void Application::EnterWifiConfigMode() {
                                                 wifi.GetApWebUrl());
     }
     UpdateStatusBarForUi();
+    ArmSyncSleepTimer();
 }
 
 void Application::ArmSyncSleepTimer() {
-    if (IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) {
+    slideshow_policy::SleepScheduleInput input;
+    input.http_server_running = IsLocalHttpServiceRunning(rawdraw_ui_manager_.get());
+    input.wifi_config_mode = WifiManager::GetInstance().IsConfigMode();
+    input.charging_blocks_sleep = false;  // Evaluated at sleep entry so unplugging resumes sleep
+    input.slideshow_interval_min = rawdraw_ui_manager_
+        ? rawdraw_ui_manager_->GetGallerySlideshowIntervalMinutes()
+        : 0;
+    input.photo_count = (rawdraw_ui_manager_ && rawdraw_ui_manager_->GetPhotoGalleryRenderer())
+        ? rawdraw_ui_manager_->GetPhotoGalleryRenderer()->GetPhotoCount()
+        : 0;
+    input.sync_interval_min = ReadSyncIntervalMinutes();
+
+    const auto decision = slideshow_policy::ComputeSleepSchedule(input);
+    if (!decision.allow_scheduled_sleep) {
+        scheduled_sleep_pending_.store(false, std::memory_order_release);
         if (sleep_timer_ != nullptr) {
             esp_timer_stop(sleep_timer_);
         }
-        ESP_LOGI(kTag, "Sync sleep timer skipped while local HTTP transfer service is running");
-        return;
-    }
-    if (rawdraw_ui_manager_ &&
-        rawdraw_ui_manager_->GetGallerySlideshowIntervalMinutes() > 0) {
-        if (sleep_timer_ != nullptr) {
-            esp_timer_stop(sleep_timer_);
+        if (input.http_server_running) {
+            ESP_LOGI(kTag, "Sync sleep timer skipped while local HTTP transfer service is running");
+        } else if (input.wifi_config_mode) {
+            ESP_LOGI(kTag, "Sync sleep timer skipped while WiFi config mode is active");
+        } else {
+            ESP_LOGI(kTag, "Sync sleep interval: 关闭");
         }
-        ESP_LOGI(kTag, "Sync sleep timer skipped while gallery slideshow is enabled");
         return;
     }
 
-    Settings nvs(kSyncNamespace, false);
-    const int interval_minutes = nvs.GetInt(kSyncIntervalKey, 30);
-    if (interval_minutes <= 0) {
-        ESP_LOGI(kTag, "Sync sleep interval: 关闭");
-        return;
-    }
     if (sleep_timer_ == nullptr) {
         esp_timer_create_args_t args = {};
         args.callback = [](void* arg) {
-            static_cast<Application*>(arg)->EnterScheduledSleep();
+            static_cast<Application*>(arg)->scheduled_sleep_pending_.store(true, std::memory_order_release);
         };
         args.arg = this;
         args.dispatch_method = ESP_TIMER_TASK;
@@ -485,46 +678,80 @@ void Application::ArmSyncSleepTimer() {
         ESP_ERROR_CHECK(esp_timer_create(&args, &sleep_timer_));
     }
     esp_timer_stop(sleep_timer_);
-    const int64_t delay_us = static_cast<int64_t>(interval_minutes) * 60 * 1000 * 1000;
-    ESP_LOGI(kTag, "Sync sleep interval: %d minutes", interval_minutes);
-    ESP_LOGI(kTag, "Scheduling sleep after sync interval: %d minutes", interval_minutes);
+    const int64_t delay_us = decision.idle_timeout_ms * 1000LL;
+    ESP_LOGI(kTag, "Scheduling deep sleep in %lld ms (slide_min=%d, timer_wake=%d)",
+             static_cast<long long>(decision.idle_timeout_ms),
+             input.slideshow_interval_min,
+             decision.enable_timer_wakeup ? 1 : 0);
     ESP_ERROR_CHECK(esp_timer_start_once(sleep_timer_, delay_us));
 }
 
 void Application::EnterScheduledSleep() {
-    if (IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) {
-        ESP_LOGI(kTag, "Scheduled sleep skipped: local HTTP transfer service is running");
-        ArmSyncSleepTimer();
-        return;
-    }
-    if (rawdraw_ui_manager_ &&
-        rawdraw_ui_manager_->GetGallerySlideshowIntervalMinutes() > 0) {
-        ESP_LOGI(kTag, "Scheduled sleep skipped: gallery slideshow is enabled");
-        ArmSyncSleepTimer();
+    slideshow_policy::SleepScheduleInput input;
+    input.http_server_running = IsLocalHttpServiceRunning(rawdraw_ui_manager_.get());
+    input.wifi_config_mode = WifiManager::GetInstance().IsConfigMode();
+    input.charging_blocks_sleep = IsChargingSleepBlocked();
+    input.slideshow_interval_min = rawdraw_ui_manager_
+        ? rawdraw_ui_manager_->GetGallerySlideshowIntervalMinutes()
+        : 0;
+    input.photo_count = (rawdraw_ui_manager_ && rawdraw_ui_manager_->GetPhotoGalleryRenderer())
+        ? rawdraw_ui_manager_->GetPhotoGalleryRenderer()->GetPhotoCount()
+        : 0;
+    input.sync_interval_min = ReadSyncIntervalMinutes();
+
+    const auto decision = slideshow_policy::ComputeSleepSchedule(input);
+    if (!decision.allow_scheduled_sleep) {
+        if (input.http_server_running) {
+            ESP_LOGI(kTag, "Scheduled sleep skipped: local HTTP transfer service is running");
+        } else if (input.wifi_config_mode) {
+            ESP_LOGI(kTag, "Scheduled sleep skipped: WiFi config mode is active");
+        } else if (input.charging_blocks_sleep) {
+            ESP_LOGI(kTag, "Scheduled sleep deferred while charging (CHARGE_GPIO_AFFECT_SLEEP=1)");
+            ArmSyncSleepTimer();
+        }
         return;
     }
 
-    ESP_LOGI(kTag, "Entering deep sleep after sync interval; BOOT wakes device");
-    wifi_connected_.store(false, std::memory_order_release);
-    esp_wifi_disconnect();
-    esp_wifi_stop();
+    WaitForDisplayRefreshComplete();
+    SaveGalleryStateToRtc();
+
+    ESP_LOGI(kTag, "Entering scheduled deep sleep (timer_wake=%d, interval=%d min); BOOT wakes device",
+             decision.enable_timer_wakeup ? 1 : 0,
+             input.slideshow_interval_min);
+    if (network_requested_.load(std::memory_order_acquire)) {
+        wifi_connected_.store(false, std::memory_order_release);
+        esp_wifi_disconnect();
+        esp_wifi_stop();
+    }
+    if (decision.enable_timer_wakeup) {
+        esp_sleep_enable_timer_wakeup(decision.timer_wakeup_us);
+    } else {
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    }
     esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
     esp_deep_sleep_start();
 }
 
 void Application::EnterManualSleep() {
     ESP_LOGI(kTag, "Entering manual deep sleep; stopping local services and WiFi");
+    scheduled_sleep_pending_.store(false, std::memory_order_release);
     if (sleep_timer_ != nullptr) {
         esp_timer_stop(sleep_timer_);
     }
     if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsHttpServerRunning()) {
         rawdraw_ui_manager_->StopApTransferMode();
+        lan_http_was_running_ = false;
     }
-    wifi_connected_.store(false, std::memory_order_release);
-    esp_wifi_disconnect();
-    esp_wifi_stop();
+    if (network_requested_.load(std::memory_order_acquire)) {
+        wifi_connected_.store(false, std::memory_order_release);
+        esp_wifi_disconnect();
+        esp_wifi_stop();
+    }
     UpdateStatusBarForUi();
     vTaskDelay(pdMS_TO_TICKS(300));
+    WaitForDisplayRefreshComplete();
+    SaveGalleryStateToRtc();
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(BOOT_BUTTON_GPIO), 0);
     esp_deep_sleep_start();
 }
@@ -533,6 +760,10 @@ void Application::Run() {
     while (true) {
         if (rawdraw_ui_manager_) {
             rawdraw_ui_manager_->PumpClockRefresh();
+        }
+        CheckLanHttpServerIdleTimeout();
+        if (scheduled_sleep_pending_.exchange(false, std::memory_order_acq_rel)) {
+            EnterScheduledSleep();
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

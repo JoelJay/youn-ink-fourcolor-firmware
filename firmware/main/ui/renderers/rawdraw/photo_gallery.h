@@ -48,6 +48,7 @@ public:
     void SetSelectedIndex(int index);
     bool SetSelectedById(const char* id);
     void EnterFullscreenMode();
+    void SetDisplayMode(DisplayMode mode);
     bool SelectNext(bool wrap);
     bool IsFullscreenMode() const { return mode_ == kFullscreenMode; }
     bool IsDeleteDialogOpen() const { return showing_delete_dialog_; }
