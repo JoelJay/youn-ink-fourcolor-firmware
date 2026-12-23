@@ -703,6 +703,80 @@ void RawDrawUiManager::StopLanHttpServer() {
     }
 }
 
+void RawDrawUiManager::StopAllHttpServers() {
+    if (ap_transfer_server_ && ap_transfer_server_->IsRunning()) {
+        ap_transfer_server_->Stop();
+    }
+}
+
+void RawDrawUiManager::ShowSleepNoticeScreen(const std::string& title,
+                                             const std::string& message,
+                                             const std::string& hint) {
+    auto* fb = lcd_ ? lcd_->GetFramebuffer() : nullptr;
+    if (!fb) return;
+
+    extern const lv_font_t SourceHanSansSC_Medium_slim;
+    const lv_font_t* title_font = &SourceHanSansSC_Medium_slim;
+    const lv_font_t* body_font = &SourceHanSansSC_Regular_slim;
+
+    auto* mutex = lcd_->GetMutex();
+    if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
+
+    const auto& theme = rawdraw::ThemeManager::Get();
+    const rawdraw::PaintStyle bg_style = theme.Style(rawdraw::ThemeToken::BackgroundPrimary);
+    const rawdraw::PaintStyle card_style = theme.Component(rawdraw::ComponentRole::Modal);
+    const rawdraw::PaintStyle shadow_style = theme.Style(rawdraw::ThemeToken::Shadow);
+    const rawdraw::PaintStyle badge_style = theme.Style(rawdraw::ThemeToken::Badge);
+    const rawdraw::Color text = theme.ColorFor(rawdraw::ThemeToken::TextPrimary);
+    const rawdraw::Color secondary = theme.ColorFor(rawdraw::ThemeToken::TextSecondary);
+    const rawdraw::Color border = theme.ColorFor(rawdraw::ThemeToken::Border);
+
+    rawdraw::Clear(fb, width_, height_);
+    rawdraw::DrawStyledRect(fb, width_, {0, 0, width_, height_}, bg_style);
+
+    const int card_w = 300;
+    const int card_h = 160;
+    const int card_x = (width_ - card_w) / 2;
+    const int card_y = (height_ - card_h) / 2;
+    const int titlebar_h = 36;
+
+    rawdraw::DrawStyledRoundRect(fb, width_, height_,
+                                 {card_x + 2, card_y + 2, card_w, card_h},
+                                 Style::kBorderRadiusLG, shadow_style);
+    rawdraw::DrawStyledRoundRect(fb, width_, height_,
+                                 {card_x, card_y, card_w, card_h},
+                                 Style::kBorderRadiusLG, card_style);
+    rawdraw::DrawStyledRoundRect(fb, width_, height_,
+                                 {card_x + 1, card_y + 1, card_w - 2, titlebar_h - 2},
+                                 Style::kBorderRadiusLG - 1, badge_style);
+    rawdraw::DrawHLine(fb, width_, card_y + titlebar_h, card_x + 1, card_x + card_w - 2, border);
+
+    const std::string fitted_title = FitTextToWidth(title.empty() ? "省电模式" : title, title_font, card_w - 24);
+    const int title_w = rawdraw::MeasureTextWidth(fitted_title.c_str(), title_font);
+    rawdraw::DrawText(fb, width_, card_x + (card_w - title_w) / 2,
+                      rawdraw::InkCenteredTextTopYInBox(title_font, fitted_title.c_str(), card_y, titlebar_h, 0),
+                      fitted_title.c_str(), title_font, badge_style.fg, height_);
+
+    const std::string fitted_msg = FitTextToWidth(message.empty() ? "设备已进入休眠" : message, body_font, card_w - 32);
+    const int msg_w = rawdraw::MeasureTextWidth(fitted_msg.c_str(), body_font);
+    rawdraw::DrawText(fb, width_, card_x + (card_w - msg_w) / 2,
+                      rawdraw::InkCenteredTextTopY(body_font, fitted_msg.c_str(), card_y + titlebar_h + 44, 0),
+                      fitted_msg.c_str(), body_font, text, height_);
+
+    const std::string fitted_hint = FitTextToWidth(hint.empty() ? "按 BOOT 键唤醒" : hint, body_font, card_w - 32);
+    const int hint_w = rawdraw::MeasureTextWidth(fitted_hint.c_str(), body_font);
+    rawdraw::DrawText(fb, width_, card_x + (card_w - hint_w) / 2,
+                      rawdraw::InkCenteredTextTopY(body_font, fitted_hint.c_str(), card_y + card_h - 32, 0),
+                      fitted_hint.c_str(), body_font, secondary, height_);
+
+    DrawGlobalPageFrame(fb, width_, height_);
+
+    if (mutex) xSemaphoreGive(mutex);
+
+    full_refresh_pending_ = true;
+    TriggerRefresh(true);
+}
+
 // ============================================================
 // Input handling
 // ============================================================

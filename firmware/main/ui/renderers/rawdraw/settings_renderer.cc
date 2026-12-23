@@ -281,6 +281,7 @@ void SettingsRenderer::Init(int width, int height) {
     first_visible_index_ = 0;
     showing_debug_info_ = false;
     debug_hint_until_us_ = 0;
+    HideConfirmDialog();
     ShowCategoryHint();
     // F1: Use PROJECT_VER macro, not hardcoded version
     if (firmware_version_.empty()) {
@@ -514,15 +515,18 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
             const char* label;
             std::string value;
         };
+        const std::string product = product_name_.empty() ? "未配置" : product_name_;
+        const std::string model = model_name_.empty() ? "未配置" : model_name_;
         const std::string version = firmware_version_.empty() ? "未知" : firmware_version_;
         const std::string serial = mac_address_.empty() ? "未读取" : mac_address_;
+        const std::string website = website_.empty() ? "--" : website_;
         const std::vector<InfoRow> rows = {
-            {"设备名称", "notellm"},
-            {"型号", "Youn-Beta1.0"},
+            {"设备名称", product},
+            {"型号", model},
             {"固件版本", version},
             {"硬件版本", chip_model_.empty() ? "ESP32-S3" : chip_model_},
             {"序列号", serial},
-            {"官方网站", "blog.lazyyoun.xyz"},
+            {"官方网站", website},
         };
         debug_visible_row_count = static_cast<int>(rows.size());
         int y = kSettingsTableTop;
@@ -601,6 +605,9 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
             RenderOtaConfirmDialog(fb, width, height);
         }
     }
+    if (showing_confirm_dialog_) {
+        RenderConfirmDialog(fb, width, height);
+    }
     // === Debug info hint (transient overlay, 3s auto-dismiss) ===
     if (showing_debug_info_ && now < debug_hint_until_us_) {
         const int hint_y = Style::kStatusBarHeight + 2;
@@ -635,7 +642,8 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
     if (kSettingsLayoutDebugOverlayEnabled &&
         !showing_about_dialog_ &&
         !showing_volume_dialog_ &&
-        !showing_ota_dialog_) {
+        !showing_ota_dialog_ &&
+        !showing_confirm_dialog_) {
         DrawSettingsLayoutDebugOverlay(fb, width, height, font_,
                                        body_top, body_bottom, nav_top,
                                        current_section_pos,
@@ -681,6 +689,22 @@ void SettingsRenderer::RenderItem(uint8_t* fb, int width, int y,
         const int track_x = content_right - track_w;
         const int track_y = row_center_y - track_h / 2;
         label_right = track_x - Style::kSpacingLG;
+        if (!item.value.empty()) {
+            const int value_right = track_x - Style::kSpacingMD;
+            const int natural_label_w = MeasureTextWidth(item.label.c_str(), font_);
+            const int min_label_w = std::min(natural_label_w, 88);
+            const int value_left_min = label_x + min_label_w + Style::kSpacingSM;
+            const int max_val_w = std::max(0, value_right - value_left_min);
+            const std::string display_value = FitTextToWidth(item.value, value_font_, max_val_w);
+            if (!display_value.empty()) {
+                const int value_w = MeasureTextWidth(display_value.c_str(), value_font_);
+                const int val_x = value_right - value_w;
+                DrawText(fb, width, val_x,
+                         InkCenteredTextTopY(value_font_, display_value.c_str(), row_center_y, kValueOpticalNudgeY),
+                         display_value.c_str(), value_font_, theme.ColorFor(ThemeToken::TextSecondary));
+                label_right = val_x - Style::kSpacingSM;
+            }
+        }
         const PaintStyle switch_style = item.checked ? theme.Style(ThemeToken::Accent)
                                                      : theme.Style(ThemeToken::Disabled);
         DrawStyledRoundRect(fb, width, 300, {track_x, track_y, track_w, track_h},
@@ -755,6 +779,32 @@ const char* SettingsRenderer::GetCheckboxIcon(bool checked) const {
 
 bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
     if (items_.empty()) return false;
+
+    if (showing_confirm_dialog_) {
+        switch (event.type) {
+            case ButtonEvent::kUpClick:
+            case ButtonEvent::kDownClick:
+                confirm_dialog_selected_ = (confirm_dialog_selected_ == 0) ? 1 : 0;
+                needs_full_refresh_ = true;
+                return true;
+            case ButtonEvent::kBootClick: {
+                const bool confirmed = (confirm_dialog_selected_ == 1);
+                auto callback = std::move(confirm_dialog_on_confirm_);
+                HideConfirmDialog();
+                if (confirmed && callback) {
+                    callback();
+                }
+                return true;
+            }
+            case ButtonEvent::kBootLongPress:
+            case ButtonEvent::kUpLongPress:
+            case ButtonEvent::kDownLongPress:
+                HideConfirmDialog();
+                return true;
+            default:
+                return true;
+        }
+    }
 
     if (showing_volume_dialog_) {
         switch (event.type) {
@@ -1108,6 +1158,28 @@ void SettingsRenderer::ShowOtaDialog(const std::vector<std::string>& versions,
     needs_full_refresh_ = true;
 }
 
+void SettingsRenderer::ShowConfirmDialog(const std::string& title,
+                                         const std::string& message,
+                                         const std::string& confirm_label,
+                                         std::function<void()> on_confirm,
+                                         const std::string& cancel_label) {
+    confirm_dialog_title_ = title.empty() ? "请确认" : title;
+    confirm_dialog_message_ = message;
+    confirm_dialog_cancel_label_ = cancel_label.empty() ? "取消" : cancel_label;
+    confirm_dialog_confirm_label_ = confirm_label.empty() ? "确认" : confirm_label;
+    confirm_dialog_on_confirm_ = std::move(on_confirm);
+    confirm_dialog_selected_ = 0;  // Default to Cancel
+    showing_confirm_dialog_ = true;
+    needs_full_refresh_ = true;
+}
+
+void SettingsRenderer::HideConfirmDialog() {
+    showing_confirm_dialog_ = false;
+    confirm_dialog_selected_ = 0;
+    confirm_dialog_on_confirm_ = nullptr;
+    needs_full_refresh_ = true;
+}
+
 void SettingsRenderer::ShowDebugInfo() {
     showing_debug_info_ = true;
     debug_hint_until_us_ = esp_timer_get_time() + 3000000;  // 3 seconds
@@ -1207,11 +1279,14 @@ void SettingsRenderer::RenderAboutDialog(uint8_t* fb, int width, int height) {
     DrawRectBorder(fb, width, {dialog_x + 8, dialog_y + 8, 12, 12}, 1, accent);
     DrawLine(fb, width, {dialog_x + 10, dialog_y + 10}, {dialog_x + 18, dialog_y + 18}, accent);
     DrawLine(fb, width, {dialog_x + 18, dialog_y + 10}, {dialog_x + 10, dialog_y + 18}, accent);
-    const char* title = "About notellm";
-    const int title_w = MeasureTextWidth(title, font_);
+    const std::string product = product_name_.empty() ? "未配置" : product_name_;
+    const std::string model = model_name_.empty() ? "未配置" : model_name_;
+    const std::string website = website_.empty() ? "--" : website_;
+    const std::string about_title = product_name_.empty() ? "关于设备" : ("About " + product_name_);
+    const int title_w = MeasureTextWidth(about_title.c_str(), font_);
     DrawText(fb, width, dialog_x + (dialog_w - title_w) / 2,
-             InkCenteredTextTopYInBox(font_, title, dialog_y, titlebar_h, 0),
-             title, font_, text, height);
+             InkCenteredTextTopYInBox(font_, about_title.c_str(), dialog_y, titlebar_h, 0),
+             about_title.c_str(), font_, text, height);
 
     // Macintosh-inspired title-bar stripes.
     for (int yy = dialog_y + 6; yy < dialog_y + titlebar_h - 5; yy += 4) {
@@ -1230,12 +1305,12 @@ void SettingsRenderer::RenderAboutDialog(uint8_t* fb, int width, int height) {
         std::string value;
     };
     const std::vector<InfoRow> rows = {
-        {"设备名称", "notellm"},
-        {"型号", "Youn-Beta1.0"},
+        {"设备名称", product},
+        {"型号", model},
         {"固件版本", firmware_version_.empty() ? "未知" : firmware_version_},
         {"硬件版本", chip_model_.empty() ? "ESP32-S3" : chip_model_},
         {"序列号", mac_address_.empty() ? "未读取" : mac_address_},
-        {"官方网站", "blog.lazyyoun.xyz"},
+        {"官方网站", website},
     };
     const int row_h = kAboutRowHeight;
     int y = dialog_y + titlebar_h + 12;
@@ -1891,6 +1966,85 @@ void SettingsRenderer::RenderOtaConfirmDialog(uint8_t* fb, int width, int height
     DrawText(fb, width, dialog_x + (dialog_w - hint_w) / 2,
              InkCenteredTextTopY(font_, hint, hint_y, 0),
              hint, font_, secondary, height);
+}
+
+void SettingsRenderer::RenderConfirmDialog(uint8_t* fb, int width, int height) {
+    const auto& theme = ThemeManager::Get();
+    const PaintStyle modal_style = theme.Component(ComponentRole::Modal);
+    const PaintStyle shadow_style = theme.Style(ThemeToken::Shadow);
+    const PaintStyle title_style = theme.Style(ThemeToken::Badge);
+    const PaintStyle selected_style = theme.Component(ComponentRole::SettingsSelected);
+    const Color text = theme.ColorFor(ThemeToken::TextPrimary);
+    const Color secondary = theme.ColorFor(ThemeToken::TextSecondary);
+    const Color border = theme.ColorFor(ThemeToken::Border);
+
+    const int dialog_w = 292;
+    const int dialog_h = 168;
+    const int dialog_x = (width - dialog_w) / 2;
+    const int dialog_y = (height - dialog_h) / 2;
+    const int titlebar_h = 32;
+    const int row_h = 28;
+    const int shadow_offset = 2;
+
+    ClearDialogRegionRounded(fb, width, height, dialog_x + 3, dialog_y + 3, dialog_w, dialog_h,
+                             Style::kBorderRadiusMD, 2);
+    DrawStyledRoundRect(fb, width, height,
+                        {dialog_x + shadow_offset, dialog_y + shadow_offset, dialog_w, dialog_h},
+                        Style::kBorderRadiusMD, shadow_style);
+    DrawStyledRoundRect(fb, width, height, {dialog_x, dialog_y, dialog_w, dialog_h},
+                        Style::kBorderRadiusMD, modal_style);
+    DrawStyledRoundRect(fb, width, height,
+                        {dialog_x + 1, dialog_y + 1, dialog_w - 2, titlebar_h - 2},
+                        Style::kBorderRadiusMD - 1, title_style);
+    DrawHLine(fb, width, dialog_y + titlebar_h, dialog_x + 1, dialog_x + dialog_w - 2, border);
+
+    const std::string title = FitTextToWidth(confirm_dialog_title_, font_, dialog_w - 24);
+    const int title_w = MeasureTextWidth(title.c_str(), font_);
+    DrawText(fb, width, dialog_x + (dialog_w - title_w) / 2,
+             InkCenteredTextTopYInBox(font_, title.c_str(), dialog_y, titlebar_h, 0),
+             title.c_str(), font_, title_style.fg, height);
+
+    const int content_x = dialog_x + 20;
+    const int content_w = dialog_w - 40;
+    int y = dialog_y + titlebar_h + 10;
+
+    if (!confirm_dialog_message_.empty()) {
+        const std::string message = FitTextToWidth(confirm_dialog_message_, font_, content_w);
+        DrawText(fb, width, content_x,
+                 InkCenteredTextTopY(font_, message.c_str(), y + 12, 0),
+                 message.c_str(), font_, secondary, height);
+    }
+    y += 30;
+
+    const std::string options[2] = {
+        confirm_dialog_cancel_label_,
+        confirm_dialog_confirm_label_,
+    };
+    const int opt_box_x = content_x - 4;
+    const int opt_box_w = content_w + 8;
+    for (int i = 0; i < 2; ++i) {
+        const bool is_selected = (i == confirm_dialog_selected_);
+        const int opt_y = y + i * row_h;
+
+        if (is_selected) {
+            DrawStyledRoundRect(fb, width, height,
+                                {opt_box_x, opt_y + 2, opt_box_w, row_h - 4},
+                                Style::kBorderRadiusSM, selected_style);
+        }
+
+        const std::string opt_text = FitTextToWidth(options[i], font_, content_w);
+        DrawText(fb, width, content_x,
+                 InkCenteredTextTopY(font_, opt_text.c_str(), opt_y + row_h / 2, 0),
+                 opt_text.c_str(), font_, is_selected ? selected_style.fg : text, height);
+    }
+
+    const char* hint = "UP/DN 选择  BOOT 确认  长按取消";
+    const std::string fitted_hint = FitTextToWidth(hint, font_, dialog_w - 24);
+    const int hint_w = MeasureTextWidth(fitted_hint.c_str(), font_);
+    const int hint_y = dialog_y + dialog_h - 16;
+    DrawText(fb, width, dialog_x + (dialog_w - hint_w) / 2,
+             InkCenteredTextTopY(font_, fitted_hint.c_str(), hint_y, 0),
+             fitted_hint.c_str(), font_, secondary, height);
 }
 
 }  // namespace rawdraw
