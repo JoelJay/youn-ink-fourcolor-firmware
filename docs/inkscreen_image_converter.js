@@ -178,6 +178,8 @@ function diffuseRgb(work, width, height, x, y, errR, errG, errB) {
   add(1, 1, 1 / 16);
 }
 
+const SUPPORTED_FORMATS = new Set(["bwry2bpp", "2bpp", "1bpp"]);
+
 async function loadImageRgbaWithSharp(inputPath) {
   let sharp;
   try {
@@ -187,6 +189,7 @@ async function loadImageRgbaWithSharp(inputPath) {
   }
 
   const { data } = await sharp(inputPath)
+    .rotate()
     .resize(SCREEN_WIDTH, SCREEN_HEIGHT, {
       fit: "contain",
       background: { r: 255, g: 255, b: 255, alpha: 1 },
@@ -203,7 +206,12 @@ async function cli() {
   const [input, output, format = "bwry2bpp"] = process.argv.slice(2);
 
   if (!input || !output) {
-    console.error("Usage: node inkscreen_image_converter.js <input-image> <output.bin> [bwry2bpp|1bpp]");
+    console.error("Usage: node inkscreen_image_converter.js <input-image> <output.bin> [bwry2bpp|2bpp|1bpp]");
+    process.exit(2);
+  }
+
+  if (!SUPPORTED_FORMATS.has(format)) {
+    console.error(`Unsupported format: "${format}". Expected one of: bwry2bpp, 2bpp, 1bpp`);
     process.exit(2);
   }
 

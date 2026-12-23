@@ -94,21 +94,58 @@ batchBtn.onclick=async()=>{const ids=[...selected];if(!ids.length)return;if(!con
 </script></body></html>
 )HTML";
 
-cJSON* ReadJsonBody(httpd_req_t* req) {
-    if (!req || req->content_len == 0 || req->content_len > 2048) return nullptr;
+constexpr size_t kMaxJsonBodySize = 2048;
+constexpr const char* kHttpStatus200 = "200 OK";
+constexpr const char* kHttpStatus400 = "400 Bad Request";
+constexpr const char* kHttpStatus404 = "404 Not Found";
+constexpr const char* kHttpStatus413 = "413 Payload Too Large";
+constexpr const char* kHttpStatus500 = "500 Internal Server Error";
+
+enum class JsonBodyError {
+    kOk,
+    kTooLarge,
+    kBadJson,
+};
+
+cJSON* ReadJsonBody(httpd_req_t* req, JsonBodyError* out_error = nullptr) {
+    auto set_error = [out_error](JsonBodyError err) {
+        if (out_error) {
+            *out_error = err;
+        }
+    };
+    if (!req || req->content_len == 0) {
+        set_error(JsonBodyError::kBadJson);
+        return nullptr;
+    }
+    if (req->content_len > kMaxJsonBodySize) {
+        set_error(JsonBodyError::kTooLarge);
+        return nullptr;
+    }
     char* buf = static_cast<char*>(calloc(1, req->content_len + 1));
-    if (!buf) return nullptr;
+    if (!buf) {
+        set_error(JsonBodyError::kBadJson);
+        return nullptr;
+    }
     size_t received = 0;
     while (received < req->content_len) {
         int ret = httpd_req_recv(req, buf + received, req->content_len - received);
         if (ret <= 0) {
             free(buf);
+            set_error(JsonBodyError::kBadJson);
             return nullptr;
         }
         received += static_cast<size_t>(ret);
     }
     cJSON* root = cJSON_Parse(buf);
     free(buf);
+    if (!root || !cJSON_IsObject(root)) {
+        if (root) {
+            cJSON_Delete(root);
+        }
+        set_error(JsonBodyError::kBadJson);
+        return nullptr;
+    }
+    set_error(JsonBodyError::kOk);
     return root;
 }
 
@@ -123,11 +160,20 @@ void CloseCurrentSession(httpd_req_t* req) {
     }
 }
 
-void SendJson(httpd_req_t* req, const char* json) {
+esp_err_t SendJson(httpd_req_t* req, const char* json, const char* status = kHttpStatus200) {
+    httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    esp_err_t ret = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
     CloseCurrentSession(req);
+    return ret;
+}
+
+esp_err_t SendJsonBodyError(httpd_req_t* req, JsonBodyError err) {
+    if (err == JsonBodyError::kTooLarge) {
+        return SendJson(req, "{\"success\":false,\"error\":\"payload_too_large\"}", kHttpStatus413);
+    }
+    return SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}", kHttpStatus400);
 }
 
 void CopyJsonString(cJSON* root, const char* key, char* out, size_t out_size) {
@@ -555,28 +601,45 @@ esp_err_t ApTransferServer::IndexHandler(httpd_req_t* req) {
 
 esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
     auto* self = static_cast<ApTransferServer*>(req->user_ctx);
-    
-    self->NotifyState(kReceivingImage, "Receiving image...");
 
-    char query[96] = {};
+    char query[128] = {};
     char format[16] = {};
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        httpd_query_key_value(query, "format", format, sizeof(format));
+    bool format_invalid = false;
+    const esp_err_t query_err = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (query_err == ESP_OK) {
+        const esp_err_t value_err = httpd_query_key_value(query, "format", format, sizeof(format));
+        if (value_err == ESP_ERR_HTTPD_RESULT_TRUNC) {
+            format_invalid = true;
+        }
+    } else if (query_err == ESP_ERR_HTTPD_RESULT_TRUNC) {
+        format_invalid = true;
     }
-    const bool is_2bpp = strcmp(format, "bwry2bpp") == 0 || strcmp(format, "2bpp") == 0;
+
+    const bool is_1bpp = !format_invalid && (format[0] == '\0' || strcmp(format, "1bpp") == 0);
+    const bool is_2bpp = !format_invalid && (strcmp(format, "bwry2bpp") == 0 || strcmp(format, "2bpp") == 0);
+    if (!is_1bpp && !is_2bpp) {
+        ESP_LOGW(kTag, "Invalid upload format: %s", format);
+        esp_err_t send_ret = SendJson(req,
+            "{\"success\":false,\"error\":\"invalid_format\"}",
+            kHttpStatus400);
+        return send_ret == ESP_OK ? ESP_FAIL : send_ret;
+    }
+
     const size_t expected_size = is_2bpp ? kImage2bppSize : kImage1bppSize;
 
     if (req->content_len != expected_size) {
-        ESP_LOGW(kTag, "Invalid upload size: %u", static_cast<unsigned>(req->content_len));
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_set_hdr(req, "Connection", "close");
-        esp_err_t send_ret = httpd_resp_send(req, is_2bpp
+        ESP_LOGW(kTag, "Invalid upload size: %u (expected %u)",
+                 static_cast<unsigned>(req->content_len),
+                 static_cast<unsigned>(expected_size));
+        const char* status = req->content_len > expected_size ? kHttpStatus413 : kHttpStatus400;
+        esp_err_t send_ret = SendJson(req, is_2bpp
             ? "{\"success\":false,\"error\":\"需要400x300 2bpp四色数据\"}"
             : "{\"success\":false,\"error\":\"需要400x300 1bpp数据\"}",
-            HTTPD_RESP_USE_STRLEN);
-        CloseCurrentSession(req);
+            status);
         return send_ret == ESP_OK ? ESP_FAIL : send_ret;
     }
+
+    self->NotifyState(kReceivingImage, "Receiving image...");
 
     auto* buf = static_cast<uint8_t*>(malloc(expected_size));
     if (!buf) {
@@ -622,8 +685,6 @@ esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
     const bool saved = photo_save(&info, buf) == 0;
     free(buf);
 
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Connection", "close");
     if (saved) {
         self->NotifyState(kImageSaved, info.id);
         if (self->image_received_callback_) {
@@ -633,12 +694,11 @@ esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
             self->photos_changed_callback_();
         }
         std::string response = std::string("{\"success\":true,\"id\":\"") + info.id + "\"}";
-        esp_err_t send_ret = httpd_resp_send(req, response.c_str(), static_cast<ssize_t>(response.size()));
+        esp_err_t send_ret = SendJson(req, response.c_str(), kHttpStatus200);
         if (send_ret != ESP_OK) {
             ESP_LOGW(kTag, "Upload response send failed: %s", esp_err_to_name(send_ret));
             return send_ret;
         }
-        CloseCurrentSession(req);
         // Return the device screen to the connection/instructions page after a
         // successful upload. Keeping the renderer in kComplete left the panel
         // showing the saved file id and made the AP flow look stuck before the
@@ -648,8 +708,7 @@ esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
     }
 
     self->NotifyState(kError, "Save failed");
-    esp_err_t send_ret = httpd_resp_send(req, "{\"success\":false,\"error\":\"保存失败\"}", HTTPD_RESP_USE_STRLEN);
-    CloseCurrentSession(req);
+    esp_err_t send_ret = SendJson(req, "{\"success\":false,\"error\":\"保存失败\"}", kHttpStatus500);
     return send_ret == ESP_OK ? ESP_FAIL : send_ret;
 }
 
@@ -678,17 +737,25 @@ esp_err_t ApTransferServer::SettingsHandler(httpd_req_t* req) {
     bool enter_sleep = false;
 
     if (req->method == HTTP_POST) {
-        cJSON* root = ReadJsonBody(req);
+        JsonBodyError body_err = JsonBodyError::kOk;
+        cJSON* root = ReadJsonBody(req, &body_err);
         if (!root) {
-            SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}");
+            SendJsonBodyError(req, body_err);
             return ESP_FAIL;
         }
         cJSON* item = cJSON_GetObjectItemCaseSensitive(root, "slideshow_interval");
-        if (cJSON_IsNumber(item)) {
-            interval = item->valueint;
-            if (interval != 0 && interval != 5 && interval != 10 && interval != 30) {
-                interval = 5;
+        if (item != nullptr) {
+            const bool is_int = cJSON_IsNumber(item) &&
+                item->valuedouble == static_cast<double>(item->valueint);
+            const int candidate = is_int ? item->valueint : -1;
+            if (!is_int || (candidate != 0 && candidate != 5 && candidate != 10 && candidate != 30)) {
+                cJSON_Delete(root);
+                SendJson(req,
+                         "{\"success\":false,\"error\":\"invalid_slideshow_interval\"}",
+                         kHttpStatus400);
+                return ESP_FAIL;
             }
+            interval = candidate;
             nvs.SetInt(kSlideshowIntervalKey, interval);
             if (self && self->settings_changed_callback_) {
                 self->settings_changed_callback_(interval);
@@ -795,12 +862,14 @@ esp_err_t ApTransferServer::PhotoHandler(httpd_req_t* req) {
     }
 
     if (req->method == HTTP_DELETE) {
+        if (!photo_exists(id)) {
+            esp_err_t ret = SendJson(req, "{\"success\":false,\"error\":\"not_found\"}", kHttpStatus404);
+            return ret == ESP_OK ? ESP_FAIL : ret;
+        }
         const bool deleted = photo_delete(id) == 0;
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_set_hdr(req, "Connection", "close");
-        esp_err_t ret = httpd_resp_send(req, deleted ? "{\"success\":true}" : "{\"success\":false}",
-                                        HTTPD_RESP_USE_STRLEN);
-        CloseCurrentSession(req);
+        esp_err_t ret = SendJson(req,
+                                 deleted ? "{\"success\":true}" : "{\"success\":false,\"error\":\"delete_failed\"}",
+                                 deleted ? kHttpStatus200 : kHttpStatus500);
         if (ret != ESP_OK) return ret;
         return deleted ? ESP_OK : ESP_FAIL;
     }
@@ -840,14 +909,21 @@ esp_err_t ApTransferServer::PhotoHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::PhotoMetaHandler(httpd_req_t* req) {
-    cJSON* root = ReadJsonBody(req);
+    JsonBodyError body_err = JsonBodyError::kOk;
+    cJSON* root = ReadJsonBody(req, &body_err);
     if (!root) {
-        SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}");
+        SendJsonBodyError(req, body_err);
         return ESP_FAIL;
     }
 
     char id[16] = {};
     CopyJsonString(root, "id", id, sizeof(id));
+    if (id[0] == '\0') {
+        cJSON_Delete(root);
+        SendJson(req, "{\"success\":false,\"error\":\"missing_id\"}", kHttpStatus400);
+        return ESP_FAIL;
+    }
+
     PhotoInfo info = {};
     bool found = false;
     const int count = photo_get_count();
@@ -859,7 +935,7 @@ esp_err_t ApTransferServer::PhotoMetaHandler(httpd_req_t* req) {
     }
     if (!found) {
         cJSON_Delete(root);
-        SendJson(req, "{\"success\":false,\"error\":\"not_found\"}");
+        SendJson(req, "{\"success\":false,\"error\":\"not_found\"}", kHttpStatus404);
         return ESP_FAIL;
     }
 
@@ -874,44 +950,73 @@ esp_err_t ApTransferServer::PhotoMetaHandler(httpd_req_t* req) {
     if (ok && self && self->photos_changed_callback_) {
         self->photos_changed_callback_();
     }
-    SendJson(req, ok ? "{\"success\":true}" : "{\"success\":false}");
+    SendJson(req,
+             ok ? "{\"success\":true}" : "{\"success\":false,\"error\":\"save_failed\"}",
+             ok ? kHttpStatus200 : kHttpStatus500);
     return ok ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t ApTransferServer::PhotoMoveHandler(httpd_req_t* req) {
-    cJSON* root = ReadJsonBody(req);
+    JsonBodyError body_err = JsonBodyError::kOk;
+    cJSON* root = ReadJsonBody(req, &body_err);
     if (!root) {
-        SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}");
+        SendJsonBodyError(req, body_err);
         return ESP_FAIL;
     }
     char id[16] = {};
     CopyJsonString(root, "id", id, sizeof(id));
     cJSON* delta_item = cJSON_GetObjectItemCaseSensitive(root, "delta");
-    const int delta = cJSON_IsNumber(delta_item) ? delta_item->valueint : 0;
+    const bool valid_delta = cJSON_IsNumber(delta_item) &&
+        delta_item->valuedouble == static_cast<double>(delta_item->valueint) &&
+        delta_item->valueint != 0;
+    const int delta = valid_delta ? delta_item->valueint : 0;
     cJSON_Delete(root);
+
+    if (id[0] == '\0') {
+        SendJson(req, "{\"success\":false,\"error\":\"missing_id\"}", kHttpStatus400);
+        return ESP_FAIL;
+    }
+    if (!valid_delta) {
+        SendJson(req, "{\"success\":false,\"error\":\"invalid_delta\"}", kHttpStatus400);
+        return ESP_FAIL;
+    }
+    if (!photo_exists(id)) {
+        SendJson(req, "{\"success\":false,\"error\":\"not_found\"}", kHttpStatus404);
+        return ESP_FAIL;
+    }
 
     auto* self = static_cast<ApTransferServer*>(req->user_ctx);
     const bool ok = photo_move(id, delta) == 0;
     if (ok && self && self->photos_changed_callback_) {
         self->photos_changed_callback_();
     }
-    SendJson(req, ok ? "{\"success\":true}" : "{\"success\":false}");
+    SendJson(req,
+             ok ? "{\"success\":true}" : "{\"success\":false,\"error\":\"move_failed\"}",
+             ok ? kHttpStatus200 : kHttpStatus500);
     return ok ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t ApTransferServer::PhotoShowHandler(httpd_req_t* req) {
-    cJSON* root = ReadJsonBody(req);
+    JsonBodyError body_err = JsonBodyError::kOk;
+    cJSON* root = ReadJsonBody(req, &body_err);
     if (!root) {
-        SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}");
+        SendJsonBodyError(req, body_err);
         return ESP_FAIL;
     }
     char id[16] = {};
     CopyJsonString(root, "id", id, sizeof(id));
     cJSON_Delete(root);
 
+    if (id[0] == '\0') {
+        SendJson(req, "{\"success\":false,\"error\":\"missing_id\"}", kHttpStatus400);
+        return ESP_FAIL;
+    }
+
     auto* self = static_cast<ApTransferServer*>(req->user_ctx);
     const bool ok = self && self->show_photo_callback_ && self->show_photo_callback_(id);
-    SendJson(req, ok ? "{\"success\":true}" : "{\"success\":false,\"error\":\"not_found\"}");
+    SendJson(req,
+             ok ? "{\"success\":true}" : "{\"success\":false,\"error\":\"not_found\"}",
+             ok ? kHttpStatus200 : kHttpStatus404);
     return ok ? ESP_OK : ESP_FAIL;
 }
 

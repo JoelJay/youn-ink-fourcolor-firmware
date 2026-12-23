@@ -85,14 +85,16 @@ curl -X POST \
 }
 ```
 
-失败常见原因：
+失败常见原因与错误状态码（`curl -fsS` 会在 4xx/5xx 时返回非零退出码）：
 
-| 原因 | 表现 |
-| --- | --- |
-| 文件大小不对 | 返回 `需要400x300 2bpp四色数据` 或 `需要400x300 1bpp数据` |
-| 设备 HTTP 服务未开启 | NAS 无法连接设备 IP |
-| IP 变化 | 需要重新读取设备设置页显示的局域网 IP |
-| 相册容量满 | 设备保存失败 |
+| HTTP 状态码 | 返回示例 | 说明 |
+| --- | --- | --- |
+| `400 Bad Request` | `{"success":false,"error":"invalid_format"}` | `format` 参数非法（仅支持省略、空值、`1bpp`、`bwry2bpp`、`2bpp`） |
+| `400 Bad Request` | `{"success":false,"error":"需要400x300 2bpp四色数据"}` / `{"success":false,"error":"需要400x300 1bpp数据"}` | 请求体小于对应格式所需字节数（`15000` 或 `30000`） |
+| `413 Payload Too Large` | `{"success":false,"error":"需要400x300 2bpp四色数据"}` / `{"success":false,"error":"需要400x300 1bpp数据"}` | 请求体超过对应格式所需字节数 |
+| `500 Internal Server Error` | `{"success":false,"error":"保存失败"}` | 设备存储写入失败（如相册容量已满或 SPIFFS 写入错误） |
+
+其他连接失败常见原因：设备 HTTP 服务未开启，或设备局域网 IP 发生变化。
 
 ## 查询图片列表
 
@@ -146,20 +148,28 @@ curl \
 ## 删除图片
 
 ```bash
-curl -X DELETE \
+curl -fsS -X DELETE \
   "http://192.168.110.238/photo?id=ap12345678901"
 ```
 
-成功返回：
+成功返回（`200 OK`）：
 
 ```json
 {"success":true}
 ```
 
+错误响应：
+
+| HTTP 状态码 | 返回示例 | 说明 |
+| --- | --- | --- |
+| `400 Bad Request` | `Missing id` | 缺少 `id` 查询参数 |
+| `404 Not Found` | `{"success":false,"error":"not_found"}` | 指定的图片 ID 不存在 |
+| `500 Internal Server Error` | `{"success":false,"error":"delete_failed"}` | 存储删除失败 |
+
 ## 更新图片信息
 
 ```bash
-curl -X POST "http://192.168.110.238/photo/meta" \
+curl -fsS -X POST "http://192.168.110.238/photo/meta" \
   -H "Content-Type: application/json" \
   -d '{
     "id": "ap12345678901",
@@ -170,18 +180,27 @@ curl -X POST "http://192.168.110.238/photo/meta" \
   }'
 ```
 
-成功返回：
+成功返回（`200 OK`）：
 
 ```json
 {"success":true}
 ```
+
+错误响应：
+
+| HTTP 状态码 | 返回示例 | 说明 |
+| --- | --- | --- |
+| `400 Bad Request` | `{"success":false,"error":"bad_json"}` / `{"success":false,"error":"missing_id"}` | JSON 格式非法或缺少 `id` |
+| `404 Not Found` | `{"success":false,"error":"not_found"}` | 指定的图片 ID 不存在 |
+| `413 Payload Too Large` | `{"success":false,"error":"payload_too_large"}` | JSON 请求体超过 2048 字节 |
+| `500 Internal Server Error` | `{"success":false,"error":"save_failed"}` | 元数据保存失败 |
 
 ## 调整图片顺序
 
 上移一位：
 
 ```bash
-curl -X POST "http://192.168.110.238/photos/move" \
+curl -fsS -X POST "http://192.168.110.238/photos/move" \
   -H "Content-Type: application/json" \
   -d '{"id":"ap12345678901","delta":-1}'
 ```
@@ -189,10 +208,49 @@ curl -X POST "http://192.168.110.238/photos/move" \
 下移一位：
 
 ```bash
-curl -X POST "http://192.168.110.238/photos/move" \
+curl -fsS -X POST "http://192.168.110.238/photos/move" \
   -H "Content-Type: application/json" \
   -d '{"id":"ap12345678901","delta":1}'
 ```
+
+成功返回（`200 OK`）：
+
+```json
+{"success":true}
+```
+
+错误响应：
+
+| HTTP 状态码 | 返回示例 | 说明 |
+| --- | --- | --- |
+| `400 Bad Request` | `{"success":false,"error":"bad_json"}` / `{"success":false,"error":"missing_id"}` / `{"success":false,"error":"invalid_delta"}` | JSON 非法、缺少 `id` 或 `delta` 不是非零整数 |
+| `404 Not Found` | `{"success":false,"error":"not_found"}` | 指定的图片 ID 不存在 |
+| `413 Payload Too Large` | `{"success":false,"error":"payload_too_large"}` | JSON 请求体超过 2048 字节 |
+| `500 Internal Server Error` | `{"success":false,"error":"move_failed"}` | 顺序调整失败（如已在边界位置或存储异常） |
+
+## 切换设备当前展示图片
+
+通过 `POST /photo/show` 可直接让设备切换到指定图片的大图显示：
+
+```bash
+curl -fsS -X POST "http://192.168.110.238/photo/show" \
+  -H "Content-Type: application/json" \
+  -d '{"id":"ap12345678901"}'
+```
+
+成功返回（`200 OK`）：
+
+```json
+{"success":true}
+```
+
+错误响应：
+
+| HTTP 状态码 | 返回示例 | 说明 |
+| --- | --- | --- |
+| `400 Bad Request` | `{"success":false,"error":"bad_json"}` / `{"success":false,"error":"missing_id"}` | JSON 非法或缺少 `id` |
+| `404 Not Found` | `{"success":false,"error":"not_found"}` | 指定的图片 ID 不存在或当前无法展示 |
+| `413 Payload Too Large` | `{"success":false,"error":"payload_too_large"}` | JSON 请求体超过 2048 字节 |
 
 ## 设置轮播周期
 
@@ -247,6 +305,14 @@ curl -X POST "http://192.168.110.238/settings" \
 | `5` | 5 分钟 |
 | `10` | 10 分钟 |
 | `30` | 30 分钟 |
+
+错误响应：
+
+| HTTP 状态码 | 返回示例 | 说明 |
+| --- | --- | --- |
+| `400 Bad Request` | `{"success":false,"error":"bad_json"}` | JSON 格式非法或请求体为空 |
+| `400 Bad Request` | `{"success":false,"error":"invalid_slideshow_interval"}` | `slideshow_interval` 非数字或不在 `{0, 5, 10, 30}` 内（不会写入 NVS） |
+| `413 Payload Too Large` | `{"success":false,"error":"payload_too_large"}` | JSON 请求体超过 2048 字节 |
 
 ## NAS 定时任务示例
 
