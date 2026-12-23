@@ -42,6 +42,8 @@ static std::atomic<bool> s_up_long_handled{false};
 static std::atomic<bool> s_down_long_handled{false};
 static std::atomic<bool> s_up_suppress_click{false};
 static std::atomic<bool> s_down_suppress_click{false};
+static std::atomic<bool> s_confirm_long_handled{false};
+static std::atomic<bool> s_confirm_suppress_click{false};
 static std::atomic<bool> s_wifi_config_combo_handled{false};
 constexpr gpio_num_t kBoardUpButtonGpio = TODO_UP_BUTTON_GPIO;
 constexpr gpio_num_t kBoardDownButtonGpio = TODO_DOWN_BUTTON_GPIO;
@@ -55,6 +57,8 @@ void EnterWifiConfigComboOnce() {
     if (s_wifi_config_combo_handled.exchange(true)) {
         return;
     }
+    s_up_suppress_click.store(true);
+    s_down_suppress_click.store(true);
     ESP_LOGI(kTag, "UP+DOWN combo detected, entering WiFi config");
     Application::GetInstance().OnWifiConfigComboLongPress();
 }
@@ -369,6 +373,18 @@ private:
             }
         });
 
+        up_button_.OnDoubleClick([]() {
+            if (s_up_suppress_click.exchange(false) || s_down_held.load()) {
+                ESP_LOGI(kTag, "UP double click suppressed");
+                return;
+            }
+            auto& app = Application::GetInstance();
+            if (app.GetRawDrawUiManager()) {
+                app.OnUpDoubleClick();
+                return;
+            }
+        });
+
         up_button_.OnPressUp([]() {
             const int64_t started_at = s_up_press_down_ms.exchange(-1);
             const bool was_long_press = started_at >= 0 && (NowMs() - started_at) >= kNavLongPressMs;
@@ -443,8 +459,17 @@ private:
             }
         });
 
-        // CONFIRM (BOOT) short press → forward to factory test (or PTT)
+        // CONFIRM (BOOT) press/click/double-click/long-press
+        confirm_button_.OnPressDown([]() {
+            s_confirm_long_handled.store(false);
+            s_confirm_suppress_click.store(false);
+        });
+
         confirm_button_.OnClick([]() {
+            if (s_confirm_suppress_click.exchange(false)) {
+                ESP_LOGI(kTag, "BOOT click suppressed after long press");
+                return;
+            }
             auto& app = Application::GetInstance();
             if (app.GetRawDrawUiManager()) {
                 app.OnBootClick();
@@ -453,8 +478,22 @@ private:
             FactoryTestService::Instance().HandleButton(FactoryTestButton::kConfirmClick);
         });
 
-        // CONFIRM (BOOT) long press → voice PTT or factory test
+        confirm_button_.OnDoubleClick([]() {
+            if (s_confirm_suppress_click.exchange(false)) {
+                ESP_LOGI(kTag, "BOOT double click suppressed after long press");
+                return;
+            }
+            auto& app = Application::GetInstance();
+            if (app.GetRawDrawUiManager()) {
+                app.OnBootDoubleClick();
+                return;
+            }
+        });
+
+        // CONFIRM (BOOT) long press → AP transfer / Wi-Fi config exit or factory test
         confirm_button_.OnLongPress([]() {
+            s_confirm_long_handled.store(true);
+            s_confirm_suppress_click.store(true);
             auto& app = Application::GetInstance();
             if (app.GetRawDrawUiManager()) {
                 app.OnBootLongPress();

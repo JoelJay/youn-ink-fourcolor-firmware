@@ -63,6 +63,9 @@ public:
     void SetItems(const std::vector<SettingsItemDef>& items);
     void UpdateItem(int index, const std::string& value);
     void UpdateChecked(int index, bool checked);
+    int FindItemIndexByLabel(const std::string& label) const;
+    void UpdateItemByLabel(const std::string& label, const std::string& value);
+    void UpdateCheckedByLabel(const std::string& label, bool checked);
     int GetItemCount() const { return static_cast<int>(items_.size()); }
     int GetSelectedIndex() const { return selected_index_; }
 

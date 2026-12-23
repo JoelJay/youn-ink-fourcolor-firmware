@@ -401,7 +401,7 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
         RenderPhotoInRect(fb, width, PhotoEntry{}, photo_x, card_y, photo_w, card_h, false);
         FooterBar footer;
         footer.SetBounds(width, height);
-        footer.SetText("UP上一张", nullptr, "BOOT看详情");
+        footer.SetText("长按BOOT传图", "双击UP切换", "长按DN设置");
         footer.Draw(fb, width, height);
         return;
     }
@@ -460,9 +460,9 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
 
     FooterBar footer;
     footer.SetBounds(width, height);
-    char counter[40];
-    snprintf(counter, sizeof(counter), "%d/%d", selected_index_ + 1, GetPhotoCount());
-    footer.SetText("UP/DN翻页", counter, "BOOT看详情");
+    char right_hint[48];
+    snprintf(right_hint, sizeof(right_hint), "长按DN设置 %d/%d", selected_index_ + 1, GetPhotoCount());
+    footer.SetText("BOOT全屏/双击删", "长按BOOT传图", right_hint);
     footer.Draw(fb, width, height);
 }
 

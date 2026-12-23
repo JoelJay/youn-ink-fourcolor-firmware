@@ -354,8 +354,8 @@ void WifiRenderer::RenderDisconnected(uint8_t* fb, int width, int height) {
              InkCenteredTextTopYInBox(font_, primary, btn_y, btn_h, 0),
              primary, font_, button_style.fg);
 
-    // Secondary hint
-    const char* secondary_hint = "长按 BOOT 进入配网模式";
+    // Secondary hint (matches global UP+DOWN combo and Settings -> Wi-Fi 配网)
+    const char* secondary_hint = "长按 UP+DN 或在设置中配网";
     int sec_w = MeasureTextWidth(secondary_hint, font_);
     int sec_x = (width - sec_w) / 2;
     int sec_y = btn_y + btn_h + Style::kSpacingSM;
@@ -442,10 +442,6 @@ bool WifiRenderer::HandleInput(const ButtonEvent& event) {
                 return false;  // Let app handle
             }
             break;
-
-        case ButtonEvent::kDownLongPress:
-            // Enter WiFi config mode
-            return false;  // Let app handle
 
         default:
             break;

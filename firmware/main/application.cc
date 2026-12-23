@@ -25,10 +25,11 @@ constexpr char kSyncNamespace[] = "sync";
 constexpr char kSyncIntervalKey[] = "sync_interval";
 constexpr char kGalleryNamespace[] = "gallery";
 constexpr char kSlideshowIntervalKey[] = "slide_min";
-constexpr int kSettingsSlideshowIndex = 3;
-constexpr int kSettingsWifiIndex = 5;
-constexpr int kSettingsHttpServerIndex = 6;
-constexpr int kSettingsLanIpIndex = 7;
+constexpr char kSettingsLabelSlideshow[] = "轮播间隔";
+constexpr char kSettingsLabelWifi[] = "Wi-Fi";
+constexpr char kSettingsLabelWifiSetup[] = "Wi-Fi 配网";
+constexpr char kSettingsLabelHttpServer[] = "局域网服务";
+constexpr char kSettingsLabelLanIp[] = "局域网IP";
 
 std::string FormatMinutesLabel(int minutes) {
     if (minutes <= 0) return "关闭";
@@ -54,8 +55,8 @@ int NextSlideshowInterval(int current) {
 void UpdateWifiSettingsItem(rawdraw::SettingsRenderer* renderer, bool connected,
                             const char* value = nullptr) {
     if (!renderer) return;
-    renderer->UpdateChecked(kSettingsWifiIndex, connected);
-    renderer->UpdateItem(kSettingsWifiIndex, value ? value : (connected ? "已连接" : "未连接"));
+    renderer->UpdateCheckedByLabel(kSettingsLabelWifi, connected);
+    renderer->UpdateItemByLabel(kSettingsLabelWifi, value ? value : (connected ? "已连接" : "未连接"));
 }
 
 void UpdateHttpServerSettingsItem(rawdraw::SettingsRenderer* renderer, bool running,
@@ -69,13 +70,13 @@ void UpdateHttpServerSettingsItem(rawdraw::SettingsRenderer* renderer, bool runn
     } else {
         value = running ? "已开启" : "已关闭";
     }
-    renderer->UpdateChecked(kSettingsHttpServerIndex, running);
-    renderer->UpdateItem(kSettingsHttpServerIndex, value);
+    renderer->UpdateCheckedByLabel(kSettingsLabelHttpServer, running);
+    renderer->UpdateItemByLabel(kSettingsLabelHttpServer, value);
 }
 
 void UpdateLanIpSettingsItem(rawdraw::SettingsRenderer* renderer, const std::string& ip_address) {
     if (!renderer) return;
-    renderer->UpdateItem(kSettingsLanIpIndex, ip_address.empty() ? "未获取" : ip_address);
+    renderer->UpdateItemByLabel(kSettingsLabelLanIp, ip_address.empty() ? "未获取" : ip_address);
 }
 
 void StartSntpClockSyncOnce() {
@@ -172,7 +173,7 @@ void Application::Initialize() {
         items.push_back({"重启", "执行", nullptr, rawdraw::SettingsItemType::Action, false,
                          []() { esp_restart(); }});
         items.push_back({"相册", "", nullptr, rawdraw::SettingsItemType::Section, false});
-        items.push_back({"轮播间隔", FormatMinutesLabel(slideshow_interval), nullptr,
+        items.push_back({kSettingsLabelSlideshow, FormatMinutesLabel(slideshow_interval), nullptr,
                          rawdraw::SettingsItemType::Action, false,
                          [this, sr]() {
                              Settings nvs(kGalleryNamespace, true);
@@ -190,10 +191,10 @@ void Application::Initialize() {
                                          WifiManager::GetInstance().IsConnected())) {
                                  ArmSyncSleepTimer();
                              }
-                             sr->UpdateItem(kSettingsSlideshowIndex, FormatMinutesLabel(next));
+                             sr->UpdateItemByLabel(kSettingsLabelSlideshow, FormatMinutesLabel(next));
                          }});
         items.push_back({"网络", "", nullptr, rawdraw::SettingsItemType::Section, false});
-        items.push_back({"Wi-Fi", "未连接", nullptr, rawdraw::SettingsItemType::Checkbox, false,
+        items.push_back({kSettingsLabelWifi, "未连接", nullptr, rawdraw::SettingsItemType::Checkbox, false,
                          [this, sr]() {
                              auto& wifi = WifiManager::GetInstance();
                              if (wifi_connected_.load(std::memory_order_acquire) || wifi.IsConnected()) {
@@ -213,7 +214,13 @@ void Application::Initialize() {
                              }
                              UpdateStatusBarForUi();
                          }});
-        items.push_back({"局域网服务", "已关闭", nullptr, rawdraw::SettingsItemType::Checkbox, false,
+        items.push_back({kSettingsLabelWifiSetup, "进入", nullptr,
+                         rawdraw::SettingsItemType::Action, false,
+                         [this]() {
+                             ESP_LOGI(kTag, "Wi-Fi setup requested from settings");
+                             EnterWifiConfigMode();
+                         }});
+        items.push_back({kSettingsLabelHttpServer, "已关闭", nullptr, rawdraw::SettingsItemType::Checkbox, false,
                          [this, sr]() {
                              if (!rawdraw_ui_manager_) return;
                              if (rawdraw_ui_manager_->IsLanHttpServerRunning()) {
@@ -253,7 +260,7 @@ void Application::Initialize() {
                              UpdateLanIpSettingsItem(sr, started ? ip : WifiManager::GetInstance().GetIpAddress());
                              UpdateStatusBarForUi();
                          }});
-        items.push_back({"局域网IP", "未获取", nullptr, rawdraw::SettingsItemType::Normal, false});
+        items.push_back({kSettingsLabelLanIp, "未获取", nullptr, rawdraw::SettingsItemType::Normal, false});
         items.push_back({"省电模式", "手动进入", nullptr,
                          rawdraw::SettingsItemType::Action, false,
                          [this]() {
@@ -371,6 +378,14 @@ void Application::OnUpClick() {
     }
 }
 
+void Application::OnUpDoubleClick() {
+    ESP_LOGI(kTag, "UP double click");
+    Board::GetInstance().FlashActivityLed();
+    if (rawdraw_ui_manager_) {
+        rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kUpDoubleClick});
+    }
+}
+
 void Application::OnDownClick() {
     ESP_LOGI(kTag, "DOWN click");
     Board::GetInstance().FlashActivityLed();
@@ -412,6 +427,14 @@ void Application::OnBootClick() {
     }
 }
 
+void Application::OnBootDoubleClick() {
+    ESP_LOGI(kTag, "BOOT double click");
+    Board::GetInstance().FlashActivityLed();
+    if (rawdraw_ui_manager_) {
+        rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kBootDoubleClick});
+    }
+}
+
 void Application::OnBootLongPress() {
     ESP_LOGI(kTag, "BOOT long press");
     NoteButtonActivity();
@@ -420,7 +443,9 @@ void Application::OnBootLongPress() {
         if (rawdraw_ui_manager_) {
             rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
         }
-        WifiManager::GetInstance().StartStation();
+        if (WifiManager::GetInstance().IsConfigMode()) {
+            WifiManager::GetInstance().StartStation();
+        }
         return;
     }
     if (rawdraw_ui_manager_) {
