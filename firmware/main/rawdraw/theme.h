@@ -107,8 +107,12 @@ public:
     bool SetThemeByKey(const char* key);
 
     PaintStyle Style(ThemeToken token) const;
+    PaintStyle Style(ThemeId id, ThemeToken token) const;
     PaintStyle Component(ComponentRole role) const;
+    Color InkOn(ThemeToken token, Color surface) const;
+    Color InkOn(ThemeId id, ThemeToken token, Color surface) const;
     Color ColorFor(ThemeToken token) const;
+    Color ColorFor(ThemeId id, ThemeToken token) const;
 
     static int ThemeCount();
     static ThemeId ThemeAt(int index);
