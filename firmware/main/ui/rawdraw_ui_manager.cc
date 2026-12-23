@@ -302,6 +302,9 @@ RawDrawUiManager::RawDrawUiManager()
                 photo_gallery_renderer_->SetSelectedIndex(count - 1);
             }
         }
+        if (current_page_ == RawDrawPageId::Gallery) {
+            RequestActivePageRefresh();
+        }
     });
     ap_transfer_server_->SetSettingsChangedCallback([this](int slideshow_interval_minutes) {
         SetGallerySlideshowIntervalMinutes(slideshow_interval_minutes);
@@ -313,6 +316,9 @@ RawDrawUiManager::RawDrawUiManager()
     ap_transfer_server_->SetPhotosChangedCallback([this]() {
         if (photo_gallery_renderer_) {
             photo_gallery_renderer_->RefreshPhotoList();
+        }
+        if (current_page_ == RawDrawPageId::Gallery) {
+            RequestActivePageRefresh();
         }
     });
     ap_transfer_server_->SetShowPhotoCallback([this](const std::string& photo_id) {
