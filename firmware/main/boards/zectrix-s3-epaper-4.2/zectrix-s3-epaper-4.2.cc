@@ -18,7 +18,10 @@
 #include "boards/zectrix/zectrix_nfc.h"
 #include "button.h"
 #include "charge_status.h"
+#include "sdkconfig.h"
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
 #include "codecs/es8311_audio_codec.h"
+#endif
 #include "config.h"
 #include "custom_lcd_display.h"
 #include "display/pages/factory_test_page_adapter.h"
@@ -80,6 +83,7 @@ public:
     }
 
     AudioCodec* GetAudioCodec() override {
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
         static Es8311AudioCodec codec(i2c_bus_,
                                       I2C_NUM_0,
                                       AUDIO_INPUT_SAMPLE_RATE,
@@ -92,6 +96,9 @@ public:
                                       AUDIO_CODEC_PA_PIN,
                                       AUDIO_CODEC_ES8311_ADDR);
         return &codec;
+#else
+        return nullptr;
+#endif
     }
 
     Display* GetDisplay() override {

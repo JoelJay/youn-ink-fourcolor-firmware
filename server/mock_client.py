@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
-mock_client.py — 模拟 ESP32 固件与 llmserve.py 进行端到端测试
+mock_client.py — 可选的遗留 WebSocket 测试脚本（非默认相册固件必需）
+
+注意:
+    默认四色相册固件仅包含本地相册、设置和 AP/局域网 HTTP 传图，不依赖外部
+    WebSocket 语音后端。本脚本仅作为可选的遗留协议测试工具保留，用于连接外部
+    兼容的 WebSocket 语音服务端。
 
 用法:
     python3 mock_client.py                          # 默认 localhost:9001
@@ -217,12 +222,12 @@ async def run_full_test(server_url: str):
                         logger.info(f"🗣️  ASR 中间结果: {data.get('text', '')}")
 
                     elif msg_type == "transcript_final":
-                        results["asrresult"] = data.get("text", "")
-                        logger.info(f"✅ ASR 最终结果: {results['asrresult']}")
+                        results["asr_result"] = data.get("text", "")
+                        logger.info(f"✅ ASR 最终结果: {results['asr_result']}")
 
                     elif msg_type == "asr_final":
-                        results["asrresult"] = data.get("text", "")
-                        logger.info(f"✅ ASR 最终结果: {results['asrresult']}")
+                        results["asr_result"] = data.get("text", "")
+                        logger.info(f"✅ ASR 最终结果: {results['asr_result']}")
 
                     elif msg_type == "cli_summary":
                         results["llm_chunks"] += 1
@@ -293,7 +298,7 @@ def print_test_report(results: dict):
     checks = [
         ("Hello 握手", results["hello_ack"]),
         ("Server Ready", results["server_ready"]),
-        ("ASR 识别", results["asrresult"] is not None and len(results["asrresult"]) > 0),
+        ("ASR 识别", results["asr_result"] is not None and len(results["asr_result"]) > 0),
         ("LLM 回复", results["llm_chunks"] > 0 or len(results["llm_full_text"]) > 0),
         ("CLI Summary / Intent", results["cli_summary"] or results["intent_response"]),
         ("TTS 音频", results["tts_audio_received"]),

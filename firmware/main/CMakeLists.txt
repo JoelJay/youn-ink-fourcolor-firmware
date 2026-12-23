@@ -3,11 +3,6 @@ set(SOURCES
     "main.cc"
     "settings.cc"
     "system_info.cc"
-    "audio/audio_codec.cc"
-    "audio/audio_service.cc"
-    "audio/codecs/es8311_audio_codec.cc"
-    "audio/processors/audio_debugger.cc"
-    "audio/processors/no_audio_processor.cc"
     "display/display.cc"
     "display/lcd_display.cc"
     "display/ui_page_registry.cc"
@@ -28,7 +23,6 @@ set(SOURCES
     "boards/zectrix-s3-epaper-4.2/i2c_power_hook.cc"
     "boards/zectrix-s3-epaper-4.2/rtc_pcf8563.cc"
     "boards/zectrix-s3-epaper-4.2/zectrix-s3-epaper-4.2.cc"
-    "boards/zectrix-s3-epaper-4.2/FT/acoustic_selftest.cc"
     "boards/zectrix-s3-epaper-4.2/FT/factory_test_service.cc"
     "rawdraw/rawdraw.cc"
     "rawdraw/theme.cc"
@@ -50,42 +44,104 @@ set(SOURCES
     "rawdraw/components/footer_bar.cc"
     "rawdraw/components/modal.cc"
     "rawdraw/components/voice_wakeup.cc"
-    "rawdraw/components/weather_card.cc"
-    "rawdraw/components/calendar.cc"
-    "common/weather_api.cc"
     "common/photo_storage.cc"
     "common/photo_downloader.cc"
     "common/storage_manager.cc"
     "common/nvs_state.cc"
-    "common/bluetooth_manager.cc"
-    "common/ble_gatt_service.cc"
-    "common/ble_image_receiver.cc"
-    "common/holiday_fetcher.cc"
     "ui/widgets/status_bar.cc"
-    "ui/renderers/rawdraw/ebook_renderer.cc"
-    "ui/renderers/rawdraw/chat_renderer.cc"
     "ui/renderers/rawdraw/settings_renderer.cc"
-    "ui/renderers/rawdraw/wifi_renderer.cc"
-    "ui/renderers/rawdraw/weather_renderer.cc"
-    "ui/renderers/rawdraw/weather_detail_renderer.cc"
-    "ui/renderers/rawdraw/lifebar_renderer.cc"
-    "ui/renderers/rawdraw/almanac_renderer.cc"
-    "ui/renderers/rawdraw/log_renderer.cc"
-    "ui/renderers/rawdraw/yearprogress_renderer.cc"
-    "ui/renderers/rawdraw/calendar_renderer.cc"
     "ui/renderers/rawdraw/photo_gallery.cc"
-    "ui/renderers/rawdraw/photo_detail_renderer.cc"
-    "ui/renderers/rawdraw/news_renderer.cc"
-    "ui/renderers/rawdraw/font_debug_renderer.cc"
-    "ui/renderers/rawdraw/font_metrics_renderer.cc"
     "ui/renderers/rawdraw/ap_transfer_renderer.cc"
     "ui/renderers/rawdraw/ap_transfer_server.cc"
     "ui/rawdraw_ui_manager.cc"
-    "ui/epd_refresh.cc"
-    "streaming/text_chunker.cc"
-    "streaming/tts_streamer.cc"
-    "streaming/stream_pipeline.cc"
 )
+
+set(REQUIRES
+    spiffs
+    mbedtls
+    spi_flash
+    efuse
+    driver
+    esp_wifi
+    nvs_flash
+    78__esp-wifi-connect
+    78__xiaozhi-fonts
+    esp_app_format
+    app_update
+    esp_partition
+    fatfs
+    esp_http_client
+    json
+    esp_timer
+    esp_http_server
+    esp_psram
+    esp_lcd
+    esp_netif
+    esp_event
+    log
+)
+
+if(CONFIG_ZECTRIX_ENABLE_AUDIO)
+    list(APPEND SOURCES
+        "audio/audio_codec.cc"
+        "audio/audio_service.cc"
+        "audio/codecs/es8311_audio_codec.cc"
+        "audio/processors/audio_debugger.cc"
+        "audio/processors/no_audio_processor.cc"
+        "boards/zectrix-s3-epaper-4.2/FT/acoustic_selftest.cc"
+    )
+    list(APPEND REQUIRES
+        78__esp-opus
+        esp_driver_i2s
+    )
+endif()
+
+if(CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES)
+    list(APPEND SOURCES
+        "rawdraw/components/weather_card.cc"
+        "rawdraw/components/calendar.cc"
+        "common/weather_api.cc"
+        "common/holiday_fetcher.cc"
+        "ui/renderers/rawdraw/ebook_renderer.cc"
+        "ui/renderers/rawdraw/chat_renderer.cc"
+        "ui/renderers/rawdraw/wifi_renderer.cc"
+        "ui/renderers/rawdraw/weather_renderer.cc"
+        "ui/renderers/rawdraw/weather_detail_renderer.cc"
+        "ui/renderers/rawdraw/lifebar_renderer.cc"
+        "ui/renderers/rawdraw/almanac_renderer.cc"
+        "ui/renderers/rawdraw/log_renderer.cc"
+        "ui/renderers/rawdraw/yearprogress_renderer.cc"
+        "ui/renderers/rawdraw/calendar_renderer.cc"
+        "ui/renderers/rawdraw/photo_detail_renderer.cc"
+        "ui/renderers/rawdraw/news_renderer.cc"
+        "ui/renderers/rawdraw/font_debug_renderer.cc"
+        "ui/renderers/rawdraw/font_metrics_renderer.cc"
+        "ui/epd_refresh.cc"
+    )
+endif()
+
+if(CONFIG_ZECTRIX_ENABLE_BLE_TRANSFER)
+    list(APPEND SOURCES
+        "common/bluetooth_manager.cc"
+        "common/ble_gatt_service.cc"
+        "common/ble_image_receiver.cc"
+    )
+    list(APPEND REQUIRES
+        bt
+    )
+endif()
+
+if(CONFIG_ZECTRIX_ENABLE_VOICE_STREAMING)
+    list(APPEND SOURCES
+        "streaming/text_chunker.cc"
+        "streaming/tts_streamer.cc"
+        "streaming/stream_pipeline.cc"
+    )
+    list(APPEND REQUIRES
+        esp_https_ota
+        mqtt
+    )
+endif()
 
 set(INCLUDE_DIRS
     "."
@@ -111,34 +167,7 @@ set(INCLUDE_DIRS
 idf_component_register(
     SRCS ${SOURCES}
     INCLUDE_DIRS ${INCLUDE_DIRS}
-    REQUIRES
-        spiffs
-        mbedtls
-        spi_flash
-        efuse
-        driver
-        esp_wifi
-        bt
-        nvs_flash
-        78__esp-opus
-        78__esp-wifi-connect
-        78__xiaozhi-fonts
-        esp_app_format
-        app_update
-        esp_partition
-        fatfs
-        esp_driver_i2s
-        esp_http_client
-        esp_https_ota
-        json
-        esp_timer
-        esp_http_server
-        mqtt
-        esp_psram
-        esp_lcd
-        esp_netif
-        esp_event
-        log
+    REQUIRES ${REQUIRES}
 )
 
 target_compile_definitions(
