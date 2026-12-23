@@ -1,199 +1,123 @@
-# Youn Ink Four Color
+# Youn Ink Four Color Firmware
 
-这是一个面向 ESP32-S3 墨水屏设备的个人 AI 助手项目。当前主线由三部分组成：ESP32 固件、Python 后端服务、以及图片/待办/设备管理页面。
-
-项目重点不是一个通用 npm 包，而是一套可以真实运行在墨水屏设备上的系统：语音对话、TTS 播放、待办同步、天气/新闻/日历/电子书/相册页面、AP 传图、OTA 固件管理，以及适配四色屏的 RawDraw UI。
+面向 ZecTrix ESP32-S3 4.2 寸四色墨水屏（400×300，SSD2683）的 2bpp BWRY 电子相册固件，同时保留 1bpp 黑白屏兼容与可选的工厂测试/遗留功能开关。
 
 ## 2BP 四色图像链路
 
 ![Youn Ink Four Color 2BP BWRY architecture](README-2bp-architecture.png)
 
-相册图片可由 PC/NAS 管理端或设备 AP 页面进入服务端，转换为 `2BP BWRY`（黑、白、红、黄）后通过 Wi-Fi 推送到 ESP32-S3 四色墨水屏。本仓库的 2BP 四色链路与 NOTE4 的 4BP 黑白灰阶相册独立维护：面板颜色、像素格式和刷新驱动均不同。
+固件主界面基于 RawDraw 原生 2bpp BWRY（黑、白、黄、红）帧缓冲直接渲染（实现位于 `firmware/main/rawdraw/rawdraw.cc`），默认编译并运行三个核心页面：
 
-## 当前状态
-
-- 后端已经切换为 `server/` 下的 Python 服务，根目录旧 Node `scripts/` 已删除。
-- 固件主界面使用 RawDraw 渲染，默认按四色屏设计，同时保留 1bpp 黑白屏兼容。
-- 主题暂时只保留一个默认视觉方向：偏任天堂感的四色主题，强调红、黄、黑、白的语义使用。
-- 图片传输支持 1bpp 黑白与 2bpp 四色 BWRY 两种格式。
-- 根目录 `.gitignore` 已排除构建产物、日志、pid、数据库、本地配置和密钥文件。
+- **相册（Gallery）**：缩略图浏览、全屏大图显示、定时轮播与照片删除。
+- **设置（Settings）**：系统重启、轮播间隔、Wi-Fi 开关、局域网 HTTP 服务、局域网 IP、手动省电模式与固件信息。
+- **传图 / 配网（APTransfer）**：设备热点（AP）传图与 Wi-Fi 配网引导页。
 
 ## 目录结构
 
 ```text
 .
-├── firmware/        ESP32-IDF 固件，RawDraw UI、页面渲染、屏幕驱动、AP 传图
-├── server/          Python 后端，WebSocket 对话、TTS、Discovery、图片推送、OTA API
-├── frontend/        管理前端源码，使用独立的 package/pnpm 工作流
-├── docs/            历史设计文档和实现记录
-├── documents/       项目资料
-└── package.json     仅保留仓库级辅助命令，不再作为旧 Node 服务入口
+├── firmware/                    ESP-IDF 固件工程（RawDraw 2bpp UI、SSD2683 驱动、AP/LAN HTTP 传图、单测）
+│   ├── main/                    应用入口、Kconfig.projbuild、板级驱动、RawDraw UI 与页面渲染器
+│   ├── partitions/              分区表配置
+│   ├── scripts/                 固件打包与辅助脚本
+│   └── tests/                   可在宿主机运行的 Wi-Fi 配网回归测试
+├── docs/                        局域网推图 HTTP API 文档与图像转换脚本
+│   ├── LAN_PHOTO_PUSH_API.md    局域网 `/status`、`/upload`、`/photos` 接口说明
+│   └── inkscreen_image_converter.js  400x300 图像转换参考脚本
+├── server/                      可选的遗留 WebSocket 模拟测试脚本
+│   └── mock_client.py           遗留协议测试 harness（非默认相册固件必需）
+├── README-2bp-architecture.png  2BP 四色图像链路架构图
+├── CONTRIBUTING.md              ESP-IDF 开发与板级调试指南
+└── SECURITY.md                  安全披露说明
 ```
 
-注意：`firmware/scripts/` 和 `frontend/scripts/` 仍然有用，分别属于固件工具和前端工具；删除的是根目录历史遗留的 `scripts/`。
+## 快速开始（ESP-IDF）
 
-## 后端服务
+### 1. 准备 ESP-IDF 环境
 
-后端入口是 `server/llmserve.py`，推荐通过 `server/start.sh` 管理。服务默认端口：
-
-| 端口 | 协议 | 用途 |
-| --- | --- | --- |
-| `9001` | WebSocket | ESP32 语音、LLM、TTS、同步消息 |
-| `8766` | UDP | 设备发现 |
-| `8766` | HTTP | 图片推送、设备图片管理、OTA API |
-| `8090` | HTTP | 独立管理服务，可选 |
-
-### 安装依赖
+安装并初始化官方 ESP-IDF（建议使用支持 ESP32-S3 的 ESP-IDF 5.x/6.x），在终端中激活环境：
 
 ```bash
-cd server
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+# 示例：按你的 ESP-IDF 实际安装位置设置 IDF_PATH
+source "$IDF_PATH/export.sh"
 ```
 
-### 启动服务
-
-```bash
-export DASHSCOPE_API_KEY=你的百炼APIKey
-cd server
-./start.sh start
-```
-
-常用命令：
-
-```bash
-cd server
-./start.sh status
-./start.sh logs
-./start.sh restart
-./start.sh stop
-```
-
-也可以从仓库根目录调用：
-
-```bash
-npm run server:start
-npm run server:status
-npm run server:logs
-```
-
-### 本地模拟设备
-
-```bash
-cd server
-python3 mock_client.py --server ws://127.0.0.1:9001
-```
-
-## 图片和设备管理
-
-图片 HTTP API 由 `server/push_image.py` 挂到 `8766` 端口。它支持：
-
-- 上传图片文件并转换后推送到设备。
-- 选择 `1bpp` 黑白格式或 `2bpp` 四色 BWRY 格式。
-- 查询设备图片列表。
-- 删除设备图片。
-- 上传固件并提供 OTA 下载。
-
-常用接口：
-
-```bash
-curl http://localhost:8766/api/status
-curl http://localhost:8766/api/images
-```
-
-上传图片示例：
-
-```bash
-curl -X POST http://localhost:8766/api/upload_image \
-  -F "image=@/path/to/photo.jpg" \
-  -F "format=bwry2bpp" \
-  -F "title=照片标题"
-```
-
-设备进入 AP 传图模式后，手机连接设备热点并访问：
-
-```text
-http://192.168.4.1
-```
-
-## 固件
-
-固件位于 `firmware/`，基于 ESP-IDF。默认面向 ZecTrix ESP32-S3 4.2 寸墨水屏，支持四色 BWRY 屏，也保留 1bpp 黑白屏配置。
-
-### 编译
+### 2. 配置并编译固件
 
 ```bash
 cd firmware
-source ~/Documents/esp/v6.0/esp-idf/export.sh
+idf.py set-target esp32s3
+idf.py menuconfig   # 可选：查看或调整面板类型与可选功能开关
 idf.py build
 ```
 
-根目录辅助命令：
+### 3. 烧录与串口日志
 
 ```bash
-npm run firmware:build
+cd firmware
+idf.py -p <PORT> flash monitor
 ```
 
-### 屏幕配置
+Windows 环境也可参考 `firmware/build_windows.ps1`，Linux/macOS 打包脚本可参考 `firmware/build.sh`。
 
-固件 Kconfig 中有屏幕类型选择：
+## Kconfig 选项
 
-```text
-ZECTRIX_EPD_PANEL_4COLOR_SSD2683  四色 BWRY 屏
-ZECTRIX_EPD_PANEL_1BPP            黑白 1bpp 屏
-```
+在 `idf.py menuconfig` → **Youn Ink Photo Frame** 菜单中可配置：
 
-如果要刷回旧黑白屏，先在 `idf.py menuconfig` 中切到 `1bpp black/white EPD`，再重新构建烧录。RawDraw 主题层会把红/黄语义色降级成黑白可读样式。
+### 屏幕类型（`ZECTRIX_EPD_PANEL_TYPE`）
 
-## UI 说明
-
-固件 UI 目前走 RawDraw 组件体系，重点页面包括：
-
-- 对话：显示用户语音、识别状态、AI 回复。
-- 待办：本地展示、服务端同步、完成/删除/编辑。
-- 设置：音量、亮度、主题、网络、同步、OTA 等。
-- 相册：缩略图列表、大图展示、AP 传图入口。
-- 天气/天气详情、新闻、黄历、年度进度、日历、电子书、日志。
-- 快速切换 Overlay：用于页面间快速跳转。
-
-四色屏主题层通过语义样式绘制组件，不建议在业务页面里继续新增裸 `RED/YELLOW/BLACK/WHITE`。新增 UI 时优先使用 RawDraw 组件和 theme token。
-
-## 环境变量
-
-常用后端环境变量：
-
-| 变量 | 默认值 | 说明 |
+| 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DASHSCOPE_API_KEY` | 无 | 百炼 API Key，启动后端必需 |
-| `LISTEN_HOST` | `0.0.0.0` | WebSocket 监听地址 |
-| `LISTEN_PORT` | `9001` | WebSocket 端口 |
-| `DISCOVERY_PORT` | `8766` | UDP 发现端口 |
-| `PUSH_IMAGE_PORT` | `8766` | 图片/OTA HTTP API 端口 |
-| `TTS_WS_CHUNK_BYTES` | `8000` | TTS 推送分片大小 |
-| `TTS_WS_CHUNK_GAP_SEC` | `0.01` | TTS 分片发送间隔 |
+| `CONFIG_ZECTRIX_EPD_PANEL_4COLOR_SSD2683` | 默认启用 | 4 色 BWRY SSD2683 面板，使用 `rawdraw.cc` 原生 2bpp 帧缓冲 |
+| `CONFIG_ZECTRIX_EPD_PANEL_1BPP` | 可选 | 兼容旧款 1bpp 黑白墨水屏，主题层自动降级为黑白可读样式 |
+| `CONFIG_ZECTRIX_EPD_4COLOR_BOOT_TEST_PATTERN` | `n` | 启动时显示黑/白/红/黄测试条纹以验证四色面板 |
 
-不要提交 `.env`、数据库、日志、pid、构建目录和固件产物。
+### 可选遗留与工厂测试子系统（默认全部关闭）
 
-## Git 提交范围
+默认相册固件仅编译核心相册、设置、AP/局域网传图模块，不链接未使用的蓝牙、音频、语音流和 MQTT/OTA 组件：
 
-建议提交：
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES` | `n` | 启用 14 个遗留 UI 页面渲染器、`weather_api`、`holiday_fetcher`、`epd_refresh` |
+| `CONFIG_ZECTRIX_ENABLE_AUDIO` | `n` | 启用 `AudioService`、ES8311 编解码器、`78__esp-opus` 以及 `FactoryTestService` 声学自检 |
+| `CONFIG_ZECTRIX_ENABLE_BLE_TRANSFER` | `n` | 启用遗留 BLE 传图模块并链接 `bt` 组件 |
+| `CONFIG_ZECTRIX_ENABLE_VOICE_STREAMING` | `n` | 启用遗留 `streaming/` 流水线并链接 `mqtt` 与 `esp_https_ota`（自动勾选音频与遗留 UI） |
 
-- `firmware/main/`、`firmware/components/`、`firmware/partitions/` 等固件源码。
-- `server/*.py`、`server/static/`、`server/requirements.txt`、`server/DEPLOY.md`。
-- `frontend/src/`、`frontend/package.json`、`frontend/pnpm-lock.yaml` 等前端源码。
-- 根目录 README、文档、配置模板。
+当未启用音频或板级 `Board::GetAudioCodec()` 返回空指针时，固件会记录日志并正常进入相册首页，不会触发致命错误。如需产线工厂测试声学自检，请在 `menuconfig` 中启用 `CONFIG_ZECTRIX_ENABLE_AUDIO` 后重新编译。
 
-不要提交：
+## 上传照片（AP 模式与局域网 HTTP）
 
-- `firmware/build/`
-- `firmware/managed_components/`
-- `firmware/sdkconfig`
-- `firmware/releases/`
-- `server/.env`
-- `server/todo.db`
-- `server/*.pid`
-- `server/*.log`
-- `frontend/.env*`
-- `frontend/dist/`
-- `node_modules/`
+设备屏幕分辨率为 `400 × 300`，支持 `bwry2bpp`（30,000 字节）和 `1bpp`（15,000 字节）两种原始像素格式：
+
+1. **AP 热点传图**：在相册页面长按 `BOOT` 键进入 AP 传图模式，使用手机或电脑连接设备热点后在浏览器打开 `http://192.168.4.1` 上传图片；再次长按 `BOOT` 键退出。
+2. **局域网 HTTP 推图**：设备连接局域网 Wi-Fi 后，在设置页打开 `局域网服务` 获取设备 IP，访问 `http://<设备IP>/` 管理图片，或使用 `curl` / NAS 脚本推送：
+
+```bash
+curl "http://<设备IP>/status"
+curl -X POST \
+  "http://<设备IP>/upload?format=bwry2bpp" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary "@/path/to/image_400x300_2bpp.bin"
+```
+
+完整接口说明请见 `docs/LAN_PHOTO_PUSH_API.md`，图像转码参考实现请见 `docs/inkscreen_image_converter.js`。
+
+## 本地回归测试
+
+宿主机无需安装 ESP-IDF 即可运行 Wi-Fi 配网单测（详见 `firmware/tests/README.md`）：
+
+```bash
+cd firmware
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I main/components/78__esp-wifi-connect/include \
+  tests/wifi_provisioning_test.cc -o /tmp/wifi_provisioning_test
+/tmp/wifi_provisioning_test
+```
+
+## 遗留测试脚本
+
+`server/mock_client.py` 仅作为可选的遗留 WebSocket 协议测试工具保留，不参与默认相册固件的构建或运行。
+
+## Git 提交注意
+
+请勿提交 `firmware/build/`、`firmware/managed_components/`、`firmware/sdkconfig`、`firmware/releases/`、`.env` 或任何本地密钥与机器路径。

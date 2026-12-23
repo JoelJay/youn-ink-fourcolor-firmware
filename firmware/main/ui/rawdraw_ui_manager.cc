@@ -232,11 +232,14 @@ RawDrawUiManager::RawDrawUiManager()
     , voice_wakeup_state_() {
     // Create renderers
     clock_.SetColor(rawdraw::ThemeManager::Get().Style(rawdraw::ThemeToken::Accent).fg);
+    settings_renderer_ = std::make_unique<rawdraw::SettingsRenderer>();
+    photo_gallery_renderer_ = std::make_unique<rawdraw::PhotoGalleryRenderer>();
+    ap_transfer_renderer_ = std::make_unique<rawdraw::ApTransferRenderer>();
+    ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
     chat_renderer_ = std::make_unique<rawdraw::ChatRenderer>();
     ebook_renderer_ = std::make_unique<rawdraw::EbookRenderer>();
     wifi_renderer_ = std::make_unique<rawdraw::WifiRenderer>();
-    settings_renderer_ = std::make_unique<rawdraw::SettingsRenderer>();
-    photo_gallery_renderer_ = std::make_unique<rawdraw::PhotoGalleryRenderer>();
     photo_detail_renderer_ = std::make_unique<rawdraw::PhotoDetailRenderer>();
     weather_renderer_ = std::make_unique<rawdraw::WeatherRenderer>();
     weather_detail_renderer_ = std::make_unique<rawdraw::WeatherDetailRenderer>();
@@ -248,8 +251,7 @@ RawDrawUiManager::RawDrawUiManager()
     calendar_renderer_ = std::make_unique<rawdraw::CalendarRenderer>();
     font_debug_renderer_ = std::make_unique<rawdraw::FontDebugRenderer>();
     font_metrics_renderer_ = std::make_unique<rawdraw::FontMetricsRenderer>();
-    ap_transfer_renderer_ = std::make_unique<rawdraw::ApTransferRenderer>();
-    ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
+#endif
     ap_transfer_server_->SetStateCallback(
         [this](rawdraw::ApTransferServer::ServerState state, const std::string& message) {
             if (!ap_transfer_renderer_) return;
@@ -537,23 +539,25 @@ void RawDrawUiManager::SetCurrentPageWithoutRender(RawDrawPageId page) {
 
 rawdraw::PageRenderer* RawDrawUiManager::GetRendererForPage(RawDrawPageId page) const {
     switch (page) {
-        case RawDrawPageId::Chat:     return chat_renderer_.get();
-        case RawDrawPageId::Ebook:    return ebook_renderer_.get();
-        case RawDrawPageId::Wifi:     return wifi_renderer_.get();
-        case RawDrawPageId::Settings: return settings_renderer_.get();
-        case RawDrawPageId::Gallery:  return photo_gallery_renderer_.get();
-        case RawDrawPageId::Weather:  return weather_renderer_.get();
-        case RawDrawPageId::News:     return news_renderer_.get();
+        case RawDrawPageId::Settings:   return settings_renderer_.get();
+        case RawDrawPageId::Gallery:    return photo_gallery_renderer_.get();
+        case RawDrawPageId::APTransfer: return ap_transfer_renderer_.get();
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
+        case RawDrawPageId::Chat:       return chat_renderer_.get();
+        case RawDrawPageId::Ebook:      return ebook_renderer_.get();
+        case RawDrawPageId::Wifi:       return wifi_renderer_.get();
+        case RawDrawPageId::Weather:    return weather_renderer_.get();
+        case RawDrawPageId::News:       return news_renderer_.get();
         case RawDrawPageId::WeatherDetail: return weather_detail_renderer_.get();
         case RawDrawPageId::PhotoDetail: return photo_detail_renderer_.get();
-        case RawDrawPageId::LifeBar:  return lifebar_renderer_.get();
-        case RawDrawPageId::Almanac:  return almanac_renderer_.get();
-        case RawDrawPageId::Log:      return log_renderer_.get();
+        case RawDrawPageId::LifeBar:    return lifebar_renderer_.get();
+        case RawDrawPageId::Almanac:    return almanac_renderer_.get();
+        case RawDrawPageId::Log:        return log_renderer_.get();
         case RawDrawPageId::YearProgress: return yearprogress_renderer_.get();
         case RawDrawPageId::Calendar:   return calendar_renderer_.get();
         case RawDrawPageId::FontDebug:  return font_debug_renderer_.get();
         case RawDrawPageId::FontMetrics: return font_metrics_renderer_.get();
-        case RawDrawPageId::APTransfer: return ap_transfer_renderer_.get();
+#endif
         default:               return nullptr;
     }
 }
@@ -621,14 +625,17 @@ bool RawDrawUiManager::TryDisplayCurrentPhotoRaw4Color() {
         size = photo_gallery_renderer_->GetCurrentPhotoSize();
         photo_width = photo_gallery_renderer_->GetCurrentPhotoWidth();
         photo_height = photo_gallery_renderer_->GetCurrentPhotoHeight();
-    } else if (current_page_ == RawDrawPageId::PhotoDetail && photo_detail_renderer_ &&
-               !photo_detail_renderer_->IsMetadataOpen() &&
-               photo_detail_renderer_->IsCurrentPhotoBwry2bpp()) {
+    }
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
+    else if (current_page_ == RawDrawPageId::PhotoDetail && photo_detail_renderer_ &&
+             !photo_detail_renderer_->IsMetadataOpen() &&
+             photo_detail_renderer_->IsCurrentPhotoBwry2bpp()) {
         data = photo_detail_renderer_->GetCurrentPhotoData();
         size = photo_detail_renderer_->GetCurrentPhotoSize();
         photo_width = photo_detail_renderer_->GetCurrentPhotoWidth();
         photo_height = photo_detail_renderer_->GetCurrentPhotoHeight();
     }
+#endif
 
     if (!data || size == 0 || photo_width <= 0 || photo_height <= 0) {
         return false;
@@ -867,14 +874,19 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
         current_page_ == RawDrawPageId::Gallery &&
         photo_gallery_renderer_ &&
         photo_gallery_renderer_->IsFullscreenMode();
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
     const bool ebook_portrait_reader =
         current_page_ == RawDrawPageId::Ebook &&
         ebook_renderer_ &&
         ebook_renderer_->IsPortraitReader();
+#else
+    const bool ebook_portrait_reader = false;
+#endif
     const bool chrome_free_page = false;
 
     // Update central_text based on current page state
     status_bar_data_.central_text.clear();
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
     if (current_page_ == RawDrawPageId::Ebook && ebook_renderer_ && !ebook_portrait_reader) {
         if (ebook_renderer_->IsReaderMode()) {
             status_bar_data_.central_text = ebook_renderer_->GetReaderFilename()
@@ -888,6 +900,7 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
                  calendar_renderer_->GetYear(), calendar_renderer_->GetMonth());
         status_bar_data_.central_text = buf;
     }
+#endif
 
     // Draw the active page content in the content area
     auto* renderer = GetActiveRenderer();
@@ -1500,6 +1513,7 @@ void RawDrawUiManager::PumpClockRefresh() {
     ArmClockRefreshTimer();
 }
 
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
 // ============================================================
 // Chat page data updates
 // ============================================================
@@ -1596,6 +1610,7 @@ void RawDrawUiManager::SetChatBottomStatus(const std::string& status) {
         }
     }
 }
+#endif
 
 // ============================================================
 // Settings page data updates
@@ -1637,6 +1652,7 @@ void RawDrawUiManager::UpdateSettingsChecked(int index, bool checked) {
     }
 }
 
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
 // ============================================================
 // WiFi page data updates
 // ============================================================
@@ -1714,6 +1730,7 @@ bool RawDrawUiManager::IsLifeBarVisible() const {
     }
     return true;
 }
+#endif
 
 // ============================================================
 // Clock and voice wakeup integration

@@ -9,15 +9,20 @@
 #ifndef RAWDRAW_UI_MANAGER_H
 #define RAWDRAW_UI_MANAGER_H
 
+#include "sdkconfig.h"
+
 // Include LVGL header FIRST so font_engine.h detects LVGL types and skips redefining them
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 
 #include "ui/renderers/rawdraw/page_renderer.h"
-#include "ui/renderers/rawdraw/chat_renderer.h"
 #include "ui/renderers/rawdraw/settings_renderer.h"
+#include "ui/renderers/rawdraw/photo_gallery.h"
+#include "ui/renderers/rawdraw/ap_transfer_renderer.h"
+#include "ui/renderers/rawdraw/ap_transfer_server.h"
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
+#include "ui/renderers/rawdraw/chat_renderer.h"
 #include "ui/renderers/rawdraw/ebook_renderer.h"
 #include "ui/renderers/rawdraw/wifi_renderer.h"
-#include "ui/renderers/rawdraw/photo_gallery.h"
 #include "ui/renderers/rawdraw/photo_detail_renderer.h"
 #include "ui/renderers/rawdraw/weather_renderer.h"
 #include "ui/renderers/rawdraw/weather_detail_renderer.h"
@@ -29,8 +34,7 @@
 #include "ui/renderers/rawdraw/font_debug_renderer.h"
 #include "ui/renderers/rawdraw/font_metrics_renderer.h"
 #include "ui/renderers/rawdraw/calendar_renderer.h"
-#include "ui/renderers/rawdraw/ap_transfer_renderer.h"
-#include "ui/renderers/rawdraw/ap_transfer_server.h"
+#endif
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/theme.h"
 #include "rawdraw/style.h"
@@ -235,6 +239,7 @@ public:
     // Page data update methods
     // ============================================================
 
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
     /**
      * @brief Add a chat message to the chat page
      */
@@ -275,6 +280,7 @@ public:
      * @brief Set bottom status text on chat page
      */
     void SetChatBottomStatus(const std::string& status);
+#endif
 
     /**
      * @brief Set settings page items
@@ -297,6 +303,7 @@ public:
     void SetRawDrawTheme(rawdraw::ThemeId theme_id);
     rawdraw::ThemeId GetRawDrawTheme() const;
 
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
     /**
      * @brief Update WiFi status page data
      */
@@ -317,16 +324,19 @@ public:
      */
     void SetLifeBarVisible(bool visible);
     bool IsLifeBarVisible() const;
+#endif
 
     // ============================================================
     // Page renderer access (for advanced usage)
     // ============================================================
 
+    rawdraw::SettingsRenderer* GetSettingsRenderer() { return settings_renderer_.get(); }
+    rawdraw::PhotoGalleryRenderer* GetPhotoGalleryRenderer() { return photo_gallery_renderer_.get(); }
+    rawdraw::ApTransferRenderer* GetApTransferRenderer() { return ap_transfer_renderer_.get(); }
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
     rawdraw::ChatRenderer* GetChatRenderer() { return chat_renderer_.get(); }
     rawdraw::EbookRenderer* GetEbookRenderer() { return ebook_renderer_.get(); }
     rawdraw::WifiRenderer* GetWifiRenderer() { return wifi_renderer_.get(); }
-    rawdraw::SettingsRenderer* GetSettingsRenderer() { return settings_renderer_.get(); }
-    rawdraw::PhotoGalleryRenderer* GetPhotoGalleryRenderer() { return photo_gallery_renderer_.get(); }
     rawdraw::PhotoDetailRenderer* GetPhotoDetailRenderer() { return photo_detail_renderer_.get(); }
     rawdraw::WeatherRenderer* GetWeatherRenderer() { return weather_renderer_.get(); }
     rawdraw::WeatherDetailRenderer* GetWeatherDetailRenderer() { return weather_detail_renderer_.get(); }
@@ -338,7 +348,7 @@ public:
     rawdraw::CalendarRenderer* GetCalendarRenderer() { return calendar_renderer_.get(); }
     rawdraw::FontDebugRenderer* GetFontDebugRenderer() { return font_debug_renderer_.get(); }
     rawdraw::FontMetricsRenderer* GetFontMetricsRenderer() { return font_metrics_renderer_.get(); }
-    rawdraw::ApTransferRenderer* GetApTransferRenderer() { return ap_transfer_renderer_.get(); }
+#endif
 
     // ============================================================
     // Display dimensions
@@ -433,11 +443,14 @@ private:
     mutable std::mutex ui_state_mutex_;
 
     // Page renderers (owned)
+    std::unique_ptr<rawdraw::SettingsRenderer> settings_renderer_;
+    std::unique_ptr<rawdraw::PhotoGalleryRenderer> photo_gallery_renderer_;
+    std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;
+    std::unique_ptr<rawdraw::ApTransferServer> ap_transfer_server_;
+#ifdef CONFIG_ZECTRIX_ENABLE_LEGACY_UI_PAGES
     std::unique_ptr<rawdraw::ChatRenderer> chat_renderer_;
     std::unique_ptr<rawdraw::EbookRenderer> ebook_renderer_;
     std::unique_ptr<rawdraw::WifiRenderer> wifi_renderer_;
-    std::unique_ptr<rawdraw::SettingsRenderer> settings_renderer_;
-    std::unique_ptr<rawdraw::PhotoGalleryRenderer> photo_gallery_renderer_;
     std::unique_ptr<rawdraw::PhotoDetailRenderer> photo_detail_renderer_;
     std::unique_ptr<rawdraw::WeatherRenderer> weather_renderer_;
     std::unique_ptr<rawdraw::WeatherDetailRenderer> weather_detail_renderer_;
@@ -449,8 +462,7 @@ private:
     std::unique_ptr<rawdraw::CalendarRenderer> calendar_renderer_;
     std::unique_ptr<rawdraw::FontDebugRenderer> font_debug_renderer_;
     std::unique_ptr<rawdraw::FontMetricsRenderer> font_metrics_renderer_;
-    std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;
-    std::unique_ptr<rawdraw::ApTransferServer> ap_transfer_server_;
+#endif
 
     // Refresh callback (provided by CustomLcdDisplay)
     RefreshCallback refresh_cb_;

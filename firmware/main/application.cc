@@ -123,15 +123,18 @@ void Application::Initialize() {
     auto& board = Board::GetInstance();
     SetDeviceState(kDeviceStateStarting);
 
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
     AudioCodec* codec = board.GetAudioCodec();
     if (codec == nullptr) {
-        ESP_LOGE(kTag, "Audio codec is null");
-        SetDeviceState(kDeviceStateFatalError);
-        return;
+        ESP_LOGW(kTag, "Audio codec is null, continuing without audio");
+    } else {
+        audio_service_.Initialize(codec);
+        audio_service_.Start();
+        audio_initialized_ = true;
     }
-
-    audio_service_.Initialize(codec);
-    audio_service_.Start();
+#else
+    ESP_LOGI(kTag, "Audio subsystem disabled by Kconfig, continuing without audio");
+#endif
 
     Display* display = board.GetDisplay();
     if (display == nullptr) {
@@ -551,19 +554,40 @@ void Application::Schedule(std::function<void()>&& callback) {
 }
 
 void Application::PlaySound(const std::string_view& sound) {
-    audio_service_.PlaySound(sound);
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
+    if (audio_initialized_) {
+        audio_service_.PlaySound(sound);
+    }
+#else
+    (void)sound;
+#endif
 }
 
 void Application::PlaySound(const std::string_view& sound, int duration_ms) {
-    audio_service_.PlaySound(sound, duration_ms);
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
+    if (audio_initialized_) {
+        audio_service_.PlaySound(sound, duration_ms);
+    }
+#else
+    (void)sound;
+    (void)duration_ms;
+#endif
 }
 
 void Application::MuteSound() {
-    audio_service_.MuteOutput();
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
+    if (audio_initialized_) {
+        audio_service_.MuteOutput();
+    }
+#endif
 }
 
 void Application::StopSound() {
-    audio_service_.ResetDecoder();
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
+    if (audio_initialized_) {
+        audio_service_.ResetDecoder();
+    }
+#endif
 }
 
 bool Application::CanEnterSleepMode() const {

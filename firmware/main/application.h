@@ -6,7 +6,12 @@
 #include <memory>
 #include <string_view>
 
+#include <esp_timer.h>
+
+#include "sdkconfig.h"
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
 #include "audio_service.h"
+#endif
 #include "device_state.h"
 
 namespace ui {
@@ -36,7 +41,9 @@ public:
     void StopSound();
     bool CanEnterSleepMode() const;
 
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
     AudioService& GetAudioService() { return audio_service_; }
+#endif
     ui::RawDrawUiManager* GetRawDrawUiManager() { return rawdraw_ui_manager_.get(); }
     void UpdateStatusBarForUi();
     void OnUpClick();
@@ -53,7 +60,10 @@ private:
 
     std::atomic<DeviceState> state_{kDeviceStateUnknown};
     std::atomic<bool> wifi_connected_{false};
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
     AudioService audio_service_;
+    bool audio_initialized_ = false;
+#endif
     std::unique_ptr<ui::RawDrawUiManager> rawdraw_ui_manager_;
     esp_timer_handle_t sleep_timer_ = nullptr;
 

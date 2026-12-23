@@ -3,7 +3,10 @@
 #include "acoustic_selftest.h"
 
 #include "application.h"
+#include "sdkconfig.h"
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
 #include "audio_codec.h"
+#endif
 #include "board.h"
 #include "boards/zectrix-s3-epaper-4.2/charge_status.h"
 #include "boards/zectrix-s3-epaper-4.2/config.h"
@@ -230,6 +233,7 @@ int ScanTargetWifiRssi() {
 
 AcousticSelftestSummary RunAudioPathTestOnce() {
     AcousticSelftestSummary summary;
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
     auto& app = Application::GetInstance();
     auto& audio_service = app.GetAudioService();
     const bool wake_word_running = audio_service.IsWakeWordRunning();
@@ -272,6 +276,11 @@ AcousticSelftestSummary RunAudioPathTestOnce() {
     if (wake_word_running) {
         audio_service.EnableWakeWordDetection(true);
     }
+#else
+    ESP_LOGW(TAG, "factory_test type=audio state=skip result=FAIL reason=audio_disabled");
+    summary.pass = false;
+    summary.reason = AcousticSelftestFailureReason::kUnsupportedCodec;
+#endif
 
     return summary;
 }
@@ -550,7 +559,11 @@ void FactoryTestService::FlowTask() {
             FillLine(snapshot_.detail1, sizeof(snapshot_.detail1), "状态=%s", summary.pass ? "PASS" : "FAIL");
             FillLine(snapshot_.detail2, sizeof(snapshot_.detail2), "round=%d fc=%d", summary.round, summary.fc);
             FillLine(snapshot_.detail3, sizeof(snapshot_.detail3), "reason=%s",
+#ifdef CONFIG_ZECTRIX_ENABLE_AUDIO
                      AcousticSelftest::FailureReasonToString(summary.reason));
+#else
+                     "audio_disabled");
+#endif
             snapshot_.detail4[0] = '\0';
         }
         PublishSnapshotLocked();

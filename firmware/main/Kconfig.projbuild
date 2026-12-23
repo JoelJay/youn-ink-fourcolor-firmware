@@ -1,29 +1,31 @@
-menu "Xiaozhi Assistant"
+menu "Youn Ink Photo Frame"
 
 config USE_EMOTE_MESSAGE_STYLE
-    bool "Use rawdraw 1bpp rendering (no LVGL)"
+    bool "Use RawDraw framebuffer rendering (no LVGL)"
     default y
     help
-        When enabled, the display uses rawdraw 1bpp framebuffer rendering
-        instead of LVGL. This is the recommended mode for the ZecTrix
-        S3 E-Paper 4.2 board as LVGL causes frequent crashes.
+        When enabled, the display uses RawDraw direct framebuffer rendering
+        (native 2bpp BWRY on 4-color SSD2683 panels, or 1bpp fallback on
+        monochrome panels) instead of LVGL. This is the recommended mode for
+        the ZecTrix S3 E-Paper 4.2 board.
 
 config BOARD_TYPE_ZECTRIX_S3_EPAPER_4_2
-    bool "zectrix-s3-epaper-4.2 FT firmware"
+    bool "ZecTrix S3 E-Paper 4.2 board"
     default y
     depends on IDF_TARGET_ESP32S3
     help
-        This local repository has been reduced to a single FT-only firmware
-        for the zectrix-s3-epaper-4.2 board.
+        Board support for the ZecTrix ESP32-S3 4.2-inch e-paper photo frame
+        hardware, with optional factory-test and legacy subsystem toggles.
 
 choice ZECTRIX_EPD_PANEL_TYPE
     prompt "ZecTrix EPD panel type"
     default ZECTRIX_EPD_PANEL_4COLOR_SSD2683
     depends on BOARD_TYPE_ZECTRIX_S3_EPAPER_4_2
     help
-        Select the e-paper panel connected to the board. The 4-color option
-        keeps the existing 1bpp UI framebuffer and converts it to the SSD2683
-        2bpp wire format during refresh.
+        Select the e-paper panel connected to the board. The 4-color SSD2683
+        option uses the native 2bpp BWRY (black/white/red/yellow) RawDraw
+        framebuffer implemented in rawdraw.cc. The 1bpp option preserves
+        monochrome black/white panel compatibility.
 
 config ZECTRIX_EPD_PANEL_1BPP
     bool "1bpp black/white EPD"
@@ -40,5 +42,40 @@ config ZECTRIX_EPD_4COLOR_BOOT_TEST_PATTERN
     help
         Show black/white/red/yellow vertical bars once during display
         initialization so a newly connected 4-color panel can be verified.
+
+config ZECTRIX_ENABLE_LEGACY_UI_PAGES
+    bool "Enable legacy UI pages (chat, weather, calendar, ebook, etc.)"
+    default n
+    help
+        Compile and allocate the 14 legacy RawDraw UI page renderers along
+        with weather_api, holiday_fetcher, epd_refresh, and legacy
+        weather/calendar components. Disabled by default so photo-frame builds
+        include only Gallery, Settings, and APTransfer.
+
+config ZECTRIX_ENABLE_AUDIO
+    bool "Enable audio subsystem (ES8311 codec, AudioService, Opus)"
+    default n
+    help
+        Compile AudioService, ES8311 codec support, 78__esp-opus, and
+        FactoryTestService acoustic self-test support. Disabled by default
+        for photo-frame builds without active audio workflows.
+
+config ZECTRIX_ENABLE_BLE_TRANSFER
+    bool "Enable legacy BLE image transfer"
+    default n
+    help
+        Compile bluetooth_manager, ble_gatt_service, and ble_image_receiver
+        and link the ESP-IDF bt component. Disabled by default in favor of AP
+        and LAN HTTP photo transfer.
+
+config ZECTRIX_ENABLE_VOICE_STREAMING
+    bool "Enable legacy voice streaming pipeline (streaming/, MQTT, OTA)"
+    default n
+    select ZECTRIX_ENABLE_AUDIO
+    select ZECTRIX_ENABLE_LEGACY_UI_PAGES
+    help
+        Compile the legacy streaming/ pipeline (text_chunker, tts_streamer,
+        stream_pipeline) and link mqtt and esp_https_ota. Disabled by default
+        for photo-frame builds.
 
 endmenu
