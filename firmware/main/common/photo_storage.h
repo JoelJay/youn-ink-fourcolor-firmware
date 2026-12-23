@@ -22,6 +22,7 @@
 #define PHOTO_DATE_LEN 24
 #define PHOTO_LOCATION_LEN 64
 #define PHOTO_BODY_LEN 256
+#define PHOTO_DEFAULT_LOCATION "未知地点"
 
 /**
  * @brief Photo metadata

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -57,7 +58,7 @@ std::string FitTextToWidth(const std::string& text, const lv_font_t* font, int m
 std::vector<std::string> WrapText(const std::string& text, const lv_font_t* font,
                                   int max_width, size_t max_lines) {
     std::vector<std::string> lines;
-    if (!font || max_width <= 0 || text.empty()) return lines;
+    if (!font || max_width <= 0 || text.empty() || max_lines == 0) return lines;
 
     std::string current;
     const char* p = text.c_str();
@@ -131,7 +132,51 @@ Color ReadPhotoPixelColor(const uint8_t* data, uint32_t size, int photo_width, b
     return ((data[offset] >> bit) & 0x01) != 0 ? WHITE : BLACK;
 }
 
+bool ParseMonthDay(const char* date_str, int* out_month, int* out_day) {
+    if (!date_str || !out_month || !out_day) return false;
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    char sep1 = 0;
+    char sep2 = 0;
+    if (sscanf(date_str, "%d%c%d%c%d", &year, &sep1, &month, &sep2, &day) == 5 &&
+        (sep1 == '-' || sep1 == '/' || sep1 == '.') && sep1 == sep2 &&
+        year >= 1900 && year <= 9999 &&
+        month >= 1 && month <= 12 &&
+        day >= 1 && day <= 31) {
+        *out_month = month;
+        *out_day = day;
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
+
+int PhotoGalleryRenderer::ComputeMaxBodyLines(int body_start_y, int meta_y, int line_step) {
+    if (line_step <= 0) return 0;
+    const int available_h = (meta_y - Style::kSpacingMD) - body_start_y;
+    if (available_h <= 0) return 0;
+    return available_h / line_step;
+}
+
+const char* PhotoGalleryRenderer::SelectBadgeText(const char* entry_date, const struct tm* now_tm) {
+    static constexpr const char* kOnThisDayBadge = "往年今日";
+    static constexpr const char* kDefaultBadge = "回忆相册";
+
+    if (!now_tm || (now_tm->tm_year + 1900) < 2020) {
+        return kDefaultBadge;
+    }
+    int entry_month = 0;
+    int entry_day = 0;
+    if (!ParseMonthDay(entry_date, &entry_month, &entry_day)) {
+        return kDefaultBadge;
+    }
+    if (entry_month == (now_tm->tm_mon + 1) && entry_day == now_tm->tm_mday) {
+        return kOnThisDayBadge;
+    }
+    return kDefaultBadge;
+}
 
 PhotoGalleryRenderer::PhotoGalleryRenderer()
     : mode_(kMemoryCardMode)
@@ -229,6 +274,9 @@ bool PhotoGalleryRenderer::HandleInput(const ButtonEvent& event) {
             break;
         case ButtonEvent::kBootClick:
             if (mode_ == kMemoryCardMode) {
+                if (photo_ids_.empty()) {
+                    break;
+                }
                 ClampSelection();
                 LoadPhotoData(selected_index_);
                 mode_ = kFullscreenMode;
@@ -331,6 +379,14 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
     const int gap = 8;
     const int info_x = 12;
 
+    const int card_y = content_top + 2;
+    const int card_h = body_h - 4;
+    const int meta_block_h = 44;
+    const int meta_y = card_y + card_h - meta_block_h - 12;
+    constexpr int kTitleLineBoxH = 24;
+    constexpr int kBodyLineBoxH = 22;
+    constexpr int kBodyLineStep = kBodyLineBoxH + 1;
+
     // Compute adaptive left panel width based on content (chat bubble style)
     // Min width for empty state, max width to leave enough space for photo
     const int left_w_min = 120;
@@ -343,7 +399,7 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
         const std::string title_text = entry.title[0] ? entry.title : "那年今日";
         const std::string body_text = entry.body[0] ? entry.body : "暂无文案";
         const std::string date_text = entry.date[0] ? entry.date : "日期未知";
-        const std::string location_text = entry.location[0] ? entry.location : "地点未知";
+        const std::string location_text = entry.location[0] ? entry.location : PHOTO_DEFAULT_LOCATION;
 
         int max_text_w = 0;
         // Title lines (2 max)
@@ -351,8 +407,12 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
         for (const auto& line : title_lines) {
             max_text_w = std::max(max_text_w, MeasureTextWidth(line.c_str(), title_font_));
         }
-        // Body lines (5 max)
-        auto body_lines = WrapText(body_text, font_, left_w_max - 24, 5);
+        // Body lines constrained by dynamic vertical space above meta block
+        const int est_body_start_y =
+            (card_y + 20) + 32 + static_cast<int>(title_lines.size()) * (kTitleLineBoxH + 2) + 4;
+        const int est_max_body_lines = ComputeMaxBodyLines(est_body_start_y, meta_y, kBodyLineStep);
+        auto body_lines = WrapText(body_text, font_, left_w_max - 24,
+                                   static_cast<size_t>(est_max_body_lines));
         for (const auto& line : body_lines) {
             max_text_w = std::max(max_text_w, MeasureTextWidth(line.c_str(), font_));
         }
@@ -366,8 +426,6 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
 
     const int photo_x = info_x + left_w + gap;
     const int photo_w = width - photo_x - 12;
-    const int card_y = content_top + 2;
-    const int card_h = body_h - 4;
 
     const auto& theme = ThemeManager::Get();
     const PaintStyle bg_style = theme.Style(ThemeToken::BackgroundPrimary);
@@ -382,7 +440,7 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
 
     if (photo_ids_.empty()) {
         const char* title = "暂无回忆";
-        const char* body = "通过 /api/push_memory 推送图片和文案";
+        const char* body = "请通过 WiFi 传图上传照片和文案";
         const int safe_x = info_x + 12;
         const int safe_w = left_w - 24;
         const int title_box_y = card_y + 34;
@@ -401,7 +459,7 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
         RenderPhotoInRect(fb, width, PhotoEntry{}, photo_x, card_y, photo_w, card_h, false);
         FooterBar footer;
         footer.SetBounds(width, height);
-        footer.SetText("UP上一张", nullptr, "BOOT看详情");
+        footer.SetText(nullptr, "0/0", nullptr);
         footer.Draw(fb, width, height);
         return;
     }
@@ -411,17 +469,19 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
     const int text_x = info_x + 12;
     const int text_w = left_w - 24;
     int y = card_y + 20;
-    const char* chip_text = "往年今日";
+    const time_t now = time(nullptr);
+    struct tm now_tm = {};
+    const struct tm* local_now = localtime_r(&now, &now_tm);
+    const char* chip_text = SelectBadgeText(entry.date, local_now);
     const int chip_text_w = MeasureTextWidth(chip_text, font_);
     Rect chip{text_x, y, std::min(text_w, chip_text_w + 24), 22};
     DrawStyledRoundRect(fb, width, height, chip, Style::kBorderRadiusSM, badge_style);
     DrawStyledText(fb, width, chip.x + (chip.w - chip_text_w) / 2,
-                   InkCenteredTextTopYInBox(font_, "往年今日", chip.y, chip.h, 0),
+                   InkCenteredTextTopYInBox(font_, chip_text, chip.y, chip.h, 0),
                    chip_text, font_, badge_style, height);
     y += 32;
 
     auto title_lines = WrapText(entry.title[0] ? entry.title : "那年今日", title_font_, text_w, 2);
-    constexpr int kTitleLineBoxH = 24;
     for (const auto& line : title_lines) {
         DrawText(fb, width, text_x, InkCenteredTextTopYInBox(title_font_, line.c_str(), y, kTitleLineBoxH, 0),
                  line.c_str(), title_font_, text);
@@ -429,20 +489,19 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
     }
     y += 4;
 
-    auto body_lines = WrapText(entry.body[0] ? entry.body : "暂无文案", font_, text_w, 5);
-    constexpr int kBodyLineBoxH = 22;
+    const int max_body_lines = ComputeMaxBodyLines(y, meta_y, kBodyLineStep);
+    auto body_lines = WrapText(entry.body[0] ? entry.body : "暂无文案", font_, text_w,
+                               static_cast<size_t>(max_body_lines));
     for (const auto& line : body_lines) {
         DrawText(fb, width, text_x, InkCenteredTextTopYInBox(font_, line.c_str(), y, kBodyLineBoxH, 0),
                  line.c_str(), font_, text);
-        y += kBodyLineBoxH + 1;
+        y += kBodyLineStep;
     }
 
-    const int meta_block_h = 44;
-    const int meta_y = card_y + card_h - meta_block_h - 12;
     DrawStyledRoundRect(fb, width, height, {text_x - 4, meta_y, text_w + 8, meta_block_h},
                         Style::kBorderRadiusSM, theme.Style(ThemeToken::BackgroundSecondary));
     const std::string date_label = entry.date[0] ? entry.date : "日期未知";
-    const std::string location_label = entry.location[0] ? entry.location : "地点未知";
+    const std::string location_label = entry.location[0] ? entry.location : PHOTO_DEFAULT_LOCATION;
     const int date_center_y = meta_y + 14;
     const int location_center_y = meta_y + 30;
     DrawText(fb, width, text_x + 4,
@@ -473,30 +532,42 @@ void PhotoGalleryRenderer::RenderPhotoInRect(uint8_t* fb, int fb_width, const Ph
                                     : theme.Component(ComponentRole::CardDefault);
     DrawStyledRoundRect(fb, fb_width, 300, {x, y, w, h}, Style::kBorderRadiusSM, frame_style);
 
-    if (entry.file_size == 0) {
-        const char* label = "无图片";
-        int tw = MeasureTextWidth(label, font_);
+    auto draw_placeholder = [&](const char* label) {
+        const int tw = MeasureTextWidth(label, font_);
         // FIX: 改用 InkCenteredTextTopYInBox，避免 line_height 居中导致中文偏上
         // 参见 wiki/projects/notellm-baseline-alignment.md
         DrawText(fb, fb_width, x + (w - tw) / 2, InkCenteredTextTopYInBox(font_, label, y, h, 0),
                  label, font_, frame_style.fg);
+    };
+
+    if (entry.file_size == 0) {
+        draw_placeholder("无图片");
         return;
     }
 
     uint8_t* photo_buf = static_cast<uint8_t*>(malloc(entry.file_size));
     if (!photo_buf) {
+        ESP_LOGW(kTag, "RenderPhotoInRect: malloc failed for id=%s size=%lu",
+                 entry.id, static_cast<unsigned long>(entry.file_size));
+        draw_placeholder("图片加载失败");
         return;
     }
     int bytes_read = photo_load(entry.id, photo_buf, entry.file_size);
     if (bytes_read <= 0 || entry.width <= 0 || entry.height <= 0) {
+        ESP_LOGW(kTag, "RenderPhotoInRect: load/dimension failed for id=%s bytes=%d size=%ux%u",
+                 entry.id, bytes_read, entry.width, entry.height);
         free(photo_buf);
+        draw_placeholder("图片加载失败");
         return;
     }
 
-    const bool bwry2bpp = IsBwry2bppImage(entry.width, entry.height, bytes_read);
-    const bool mono1bpp = IsMono1bppImage(entry.width, entry.height, bytes_read);
+    const bool bwry2bpp = IsBwry2bppImage(entry.width, entry.height, static_cast<uint32_t>(bytes_read));
+    const bool mono1bpp = IsMono1bppImage(entry.width, entry.height, static_cast<uint32_t>(bytes_read));
     if (!bwry2bpp && !mono1bpp) {
+        ESP_LOGW(kTag, "RenderPhotoInRect: invalid image format for id=%s bytes=%d size=%ux%u",
+                 entry.id, bytes_read, entry.width, entry.height);
         free(photo_buf);
+        draw_placeholder("图片加载失败");
         return;
     }
 
@@ -542,9 +613,17 @@ void PhotoGalleryRenderer::RenderFullscreenMode(uint8_t* fb, int width, int heig
 
     if (photo_ids_.empty() || !current_photo_data_ || current_photo_size_ == 0) {
         const char* label = "无法加载照片";
-        int tw = MeasureTextWidth(label, font_);
-        DrawText(fb, width, (width - tw) / 2, height / 2, label, font_,
-                 theme.ColorFor(ThemeToken::TextPrimary));
+        const char* hint = "BOOT返回";
+        const int label_w = MeasureTextWidth(label, font_);
+        const int hint_w = MeasureTextWidth(hint, font_);
+        const int label_box_y = height / 2 - 24;
+        const int hint_box_y = height / 2 + 4;
+        DrawText(fb, width, (width - label_w) / 2,
+                 InkCenteredTextTopYInBox(font_, label, label_box_y, 24, 0),
+                 label, font_, theme.ColorFor(ThemeToken::TextPrimary));
+        DrawText(fb, width, (width - hint_w) / 2,
+                 InkCenteredTextTopYInBox(font_, hint, hint_box_y, 22, 0),
+                 hint, font_, theme.ColorFor(ThemeToken::TextSecondary));
         return;
     }
 
