@@ -6,6 +6,7 @@
 #include "common/photo_storage.h"
 #include "display.h"
 #include "settings.h"
+#include "ssid_manager.h"
 #include "ui/rawdraw_ui_manager.h"
 #include "wifi_manager.h"
 
@@ -286,12 +287,12 @@ void Application::Initialize() {
     // Set up WiFi status callback to update StatusBar
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
         switch (event) {
-            case NetworkEvent::Connected:
+            case NetworkEvent::Connected: {
                 ESP_LOGI(kTag, "WiFi connected: %s", data.c_str());
                 wifi_connected_.store(true, std::memory_order_release);
                 StartSntpClockSyncOnce();
+                const std::string ip = data.empty() ? WifiManager::GetInstance().GetIpAddress() : data;
                 if (rawdraw_ui_manager_ && !rawdraw_ui_manager_->IsLanHttpServerRunning()) {
-                    const std::string ip = data.empty() ? WifiManager::GetInstance().GetIpAddress() : data;
                     if (!ip.empty()) {
                         const bool started = rawdraw_ui_manager_->StartLanHttpServer(ip);
                         ESP_LOGI(kTag, "LAN HTTP server auto-start after WiFi: started=%d url=http://%s/",
@@ -305,12 +306,15 @@ void Application::Initialize() {
                 if (rawdraw_ui_manager_ &&
                     rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::APTransfer &&
                     !rawdraw_ui_manager_->IsApTransferModeRunning()) {
-                    ESP_LOGI(kTag, "WiFi connected while config page is visible, returning to gallery");
-                    rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+                    const std::string connected_ssid = WifiManager::GetInstance().GetSsid();
+                    ESP_LOGI(kTag, "WiFi connected after setup: ssid=%s url=http://%s/",
+                             connected_ssid.c_str(), ip.c_str());
+                    rawdraw_ui_manager_->ShowWifiConnectedPage(connected_ssid, ip);
                 }
                 UpdateStatusBarForUi();
                 ArmSyncSleepTimer();
                 break;
+            }
             case NetworkEvent::Disconnected:
                 ESP_LOGI(kTag, "WiFi disconnected");
                 wifi_connected_.store(false, std::memory_order_release);
@@ -335,17 +339,26 @@ void Application::Initialize() {
                 }
                 UpdateStatusBarForUi();
                 break;
-            case NetworkEvent::WifiConfigModeExit:
+            case NetworkEvent::WifiConfigModeExit: {
+                wifi_connected_.store(WifiManager::GetInstance().IsConnected(),
+                                      std::memory_order_release);
                 if (rawdraw_ui_manager_ &&
                     rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::APTransfer &&
                     !rawdraw_ui_manager_->IsApTransferModeRunning()) {
-                    ESP_LOGI(kTag, "WiFi config AP exited, returning to gallery");
-                    rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+                    std::string target_ssid = WifiManager::GetInstance().GetSsid();
+                    if (target_ssid.empty()) {
+                        const auto& saved = SsidManager::GetInstance().GetSsidList();
+                        if (!saved.empty()) {
+                            target_ssid = saved.front().ssid;
+                        }
+                    }
+                    ESP_LOGI(kTag, "WiFi config AP exited, showing connecting state for '%s'",
+                             target_ssid.c_str());
+                    rawdraw_ui_manager_->ShowWifiConnectingPage(target_ssid);
                 }
-                wifi_connected_.store(WifiManager::GetInstance().IsConnected(),
-                                      std::memory_order_release);
                 UpdateStatusBarForUi();
                 break;
+            }
             case NetworkEvent::ModemDetecting:
             case NetworkEvent::ModemErrorNoSim:
             case NetworkEvent::ModemErrorRegDenied:

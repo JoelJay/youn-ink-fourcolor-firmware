@@ -1,11 +1,13 @@
 // Host regression test: c++ -std=c++17 -fsanitize=address,undefined \
 //   -I main/components/78__esp-wifi-connect/include tests/wifi_provisioning_test.cc \
 //   -o /tmp/wifi_provisioning_test && /tmp/wifi_provisioning_test
+#include "wifi_connect_error.h"
 #include "wifi_credentials.h"
 #include "wifi_request_body.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #ifdef WIFI_TEST_JSON
 #include "cJSON.h"
@@ -51,6 +53,30 @@ int main() {
     char output[20]{};
     assert(ReadWifiRequestBody(output, 10, [](char*, size_t) { return 0; }) != 0);
     assert(ReadWifiRequestBody(output, 10, [](char*, size_t) { return -3; }) == -3);
+
+    // Verify Wi-Fi disconnect reason classification
+    {
+        auto auth1 = wifi_connect_error::ClassifyFailure(true, false, wifi_connect_error::kReasonAuthFail);
+        assert(std::string(auth1.code) == "auth_failed");
+        auto auth2 = wifi_connect_error::ClassifyFailure(true, false, wifi_connect_error::kReason4WayHandshakeTimeout);
+        assert(std::string(auth2.code) == "auth_failed");
+        auto auth3 = wifi_connect_error::ClassifyFailure(true, false, wifi_connect_error::kReasonHandshakeTimeout);
+        assert(std::string(auth3.code) == "auth_failed");
+
+        auto not_found1 = wifi_connect_error::ClassifyFailure(true, false, wifi_connect_error::kReasonNoApFound);
+        assert(std::string(not_found1.code) == "ap_not_found");
+        auto not_found2 = wifi_connect_error::ClassifyFailure(true, false, wifi_connect_error::kReasonNoApFoundWCompatibleSecurity);
+        assert(std::string(not_found2.code) == "ap_not_found");
+
+        auto dhcp = wifi_connect_error::ClassifyFailure(false, true, 0);
+        assert(std::string(dhcp.code) == "dhcp_timeout");
+
+        auto timeout = wifi_connect_error::ClassifyFailure(false, false, 0);
+        assert(std::string(timeout.code) == "connect_failed");
+
+        auto other_disconnect = wifi_connect_error::ClassifyFailure(true, false, 1);
+        assert(std::string(other_disconnect.code) == "connect_failed");
+    }
 #ifdef WIFI_TEST_JSON
     // Exercise the same cJSON serialization used by scan and saved-list replies.
     for (const std::string& name : {std::string("Home\"WiFi"), std::string("Home\\WiFi"),

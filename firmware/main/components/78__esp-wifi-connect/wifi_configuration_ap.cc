@@ -17,6 +17,7 @@
 #include <esp_smartconfig.h>
 #endif
 #include "ssid_manager.h"
+#include "wifi_connect_error.h"
 #include "wifi_credentials.h"
 #include "wifi_request_body.h"
 #include "sdkconfig.h"
@@ -25,6 +26,41 @@
 
 #define WIFI_GOT_IP_BIT BIT0
 #define WIFI_FAIL_BIT   BIT1
+
+namespace {
+
+constexpr uint64_t kAutoExitDelayMs = 3000;
+
+esp_err_t SendJsonError(httpd_req_t* req, const char* status,
+                        const char* error_code, const char* message) {
+    cJSON* root = cJSON_CreateObject();
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    if (!root) {
+        return httpd_resp_sendstr(
+            req, "{\"success\":false,\"error_code\":\"internal_error\",\"error\":\"Out of memory\"}");
+    }
+    cJSON_AddBoolToObject(root, "success", false);
+    cJSON_AddStringToObject(root, "error_code", error_code ? error_code : "connect_failed");
+    cJSON_AddStringToObject(root, "error", message ? message : "Request failed");
+    char* json_str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json_str) {
+        return httpd_resp_sendstr(
+            req, "{\"success\":false,\"error_code\":\"internal_error\",\"error\":\"Out of memory\"}");
+    }
+    esp_err_t ret = httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(json_str);
+    return ret;
+}
+
+struct ExitTaskParams {
+    WifiConfigurationAp* self;
+    uint32_t delay_ms;
+};
+
+}  // namespace
 
 extern const char index_html_start[] asm("_binary_wifi_configuration_html_start");
 extern const char done_html_start[] asm("_binary_wifi_configuration_done_html_start");
@@ -87,6 +123,11 @@ void WifiConfigurationAp::SetPassword(const std::string &password)
 
 void WifiConfigurationAp::Start()
 {
+    is_connecting_.store(false, std::memory_order_release);
+    sta_associated_.store(false, std::memory_order_release);
+    last_disconnect_reason_.store(0, std::memory_order_release);
+    exit_triggered_.store(false, std::memory_order_release);
+
     // Register event handlers
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
                                                         ESP_EVENT_ANY_ID,
@@ -108,7 +149,7 @@ void WifiConfigurationAp::Start()
     esp_timer_create_args_t timer_args = {
         .callback = [](void* arg) {
             auto* self = static_cast<WifiConfigurationAp*>(arg);
-            if (!self->is_connecting_) {
+            if (!self->is_connecting_.load(std::memory_order_acquire)) {
                 esp_wifi_scan_start(nullptr, false);
             }
         },
@@ -118,6 +159,19 @@ void WifiConfigurationAp::Start()
         .skip_unhandled_events = true
     };
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &scan_timer_));
+
+    esp_timer_create_args_t exit_timer_args = {
+        .callback = [](void* arg) {
+            auto* self = static_cast<WifiConfigurationAp*>(arg);
+            ESP_LOGI(TAG, "Auto-exit timer fired; exiting config mode");
+            self->TriggerExitAsync(0);
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_auto_exit_timer",
+        .skip_unhandled_events = true
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&exit_timer_args, &auto_exit_timer_));
 }
 
 std::string WifiConfigurationAp::GetSsid()
@@ -245,9 +299,9 @@ void WifiConfigurationAp::StartWebServer()
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 24;
     config.uri_match_fn = httpd_uri_match_wildcard;
-    // 5G Network takes longer to connect
-    config.recv_wait_timeout = 15;
-    config.send_wait_timeout = 15;
+    // Exceed the 30-second Wi-Fi connection wait in ConnectToWifi
+    config.recv_wait_timeout = 35;
+    config.send_wait_timeout = 35;
     ESP_ERROR_CHECK(httpd_start(&server_, &config));
 
     // Register the index.html file
@@ -386,15 +440,19 @@ void WifiConfigurationAp::StartWebServer()
         .handler = [](httpd_req_t *req) -> esp_err_t {
             char *buf;
             size_t buf_len = req->content_len;
-            if (buf_len == 0 || buf_len > 1024) { // 限制最大请求体大小
-                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Payload too large");
-                return ESP_FAIL;
+            if (buf_len == 0) {
+                SendJsonError(req, "400 Bad Request", "invalid_request", "Empty request body");
+                return ESP_OK;
+            }
+            if (buf_len > 1024) { // 限制最大请求体大小
+                SendJsonError(req, "400 Bad Request", "payload_too_large", "Payload too large");
+                return ESP_OK;
             }
 
             buf = (char *)malloc(buf_len + 1);
             if (!buf) {
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to allocate memory");
-                return ESP_FAIL;
+                SendJsonError(req, "500 Internal Server Error", "internal_error", "Failed to allocate memory");
+                return ESP_OK;
             }
 
             int receive_result = ReadWifiRequestBody(buf, buf_len,
@@ -404,19 +462,19 @@ void WifiConfigurationAp::StartWebServer()
             if (receive_result != 0) {
                 free(buf);
                 if (receive_result == HTTPD_SOCK_ERR_TIMEOUT) {
-                    httpd_resp_send_408(req);
+                    SendJsonError(req, "408 Request Timeout", "request_timeout", "Request timed out");
                 } else {
-                    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Failed to receive request");
+                    SendJsonError(req, "400 Bad Request", "receive_failed", "Failed to receive request");
                 }
-                return ESP_FAIL;
+                return ESP_OK;
             }
 
             // 解析 JSON 数据
             cJSON *json = cJSON_Parse(buf);
             free(buf);
             if (!json) {
-                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
-                return ESP_FAIL;
+                SendJsonError(req, "400 Bad Request", "invalid_json", "Invalid JSON");
+                return ESP_OK;
             }
 
             cJSON *ssid_item = cJSON_GetObjectItemCaseSensitive(json, "ssid");
@@ -424,7 +482,7 @@ void WifiConfigurationAp::StartWebServer()
 
             if (!cJSON_IsString(ssid_item) || (ssid_item->valuestring == NULL) || (strlen(ssid_item->valuestring) >= 33)) {
                 cJSON_Delete(json);
-                httpd_resp_send(req, "{\"success\":false,\"error\":\"Invalid SSID\"}", HTTPD_RESP_USE_STRLEN);
+                SendJsonError(req, "200 OK", "invalid_ssid", "Invalid SSID");
                 return ESP_OK;
             }
 
@@ -432,7 +490,7 @@ void WifiConfigurationAp::StartWebServer()
             std::string password_str = "";
             if (password_item && !cJSON_IsString(password_item)) {
                 cJSON_Delete(json);
-                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid password type");
+                SendJsonError(req, "400 Bad Request", "invalid_password", "Invalid password type");
                 return ESP_OK;
             }
             if (cJSON_IsString(password_item) && password_item->valuestring) {
@@ -440,8 +498,8 @@ void WifiConfigurationAp::StartWebServer()
             }
             if (!wifi_credentials::Valid(ssid_str, password_str)) {
                 cJSON_Delete(json);
-                httpd_resp_set_type(req, "application/json");
-                httpd_resp_sendstr(req, "{\"success\":false,\"error\":\"SSID must be 1-32 bytes; password must be empty, 8-63 bytes, or 64 hexadecimal digits\"}");
+                SendJsonError(req, "200 OK", "invalid_credentials",
+                              "SSID must be 1-32 bytes; password must be empty, 8-63 bytes, or 64 hexadecimal digits");
                 return ESP_OK;
             }
 
@@ -449,7 +507,8 @@ void WifiConfigurationAp::StartWebServer()
             auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
             if (!this_->ConnectToWifi(ssid_str, password_str)) {
                 cJSON_Delete(json);
-                httpd_resp_send(req, "{\"success\":false,\"error\":\"Failed to connect to the Access Point\"}", HTTPD_RESP_USE_STRLEN);
+                SendJsonError(req, "200 OK", this_->GetLastConnectErrorCode(),
+                              this_->GetLastConnectErrorMessage());
                 return ESP_OK;
             }
 
@@ -459,6 +518,7 @@ void WifiConfigurationAp::StartWebServer()
             httpd_resp_set_type(req, "application/json");
             httpd_resp_set_hdr(req, "Connection", "close");
             httpd_resp_send(req, "{\"success\":true}", HTTPD_RESP_USE_STRLEN);
+            this_->ScheduleAutoExit(kAutoExitDelayMs);
             return ESP_OK;
         },
         .user_ctx = this
@@ -492,19 +552,10 @@ void WifiConfigurationAp::StartWebServer()
             // 发送响应
             httpd_resp_send(req, "{\"success\":true}", HTTPD_RESP_USE_STRLEN);
             
-            // 延迟调用回调，确保HTTP响应完全发送
-            ESP_LOGI(TAG, "Exiting config mode...");
-            xTaskCreate([](void *ctx) {
-                // 等待200ms确保HTTP响应完全发送
-                vTaskDelay(pdMS_TO_TICKS(200));
-                
-                auto* self = static_cast<WifiConfigurationAp*>(ctx);
-                // 通知回调退出配网模式
-                if (self->on_exit_requested_) {
-                    self->on_exit_requested_();
-                }
-                vTaskDelete(NULL);
-            }, "exit_config_task", 8192, this_, 5, NULL);
+            // Cancel auto-exit timer and trigger async exit after response flushes
+            ESP_LOGI(TAG, "Exiting config mode via /exit...");
+            this_->CancelAutoExit();
+            this_->TriggerExitAsync(200);
             
             return ESP_OK;
         },
@@ -514,7 +565,7 @@ void WifiConfigurationAp::StartWebServer()
 
     auto captive_portal_handler = [](httpd_req_t *req) -> esp_err_t {
         auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
-        std::string url = this_->GetWebServerUrl() + "/?lang=" + this_->language_ + "&_=" + std::to_string(esp_timer_get_time());
+        std::string url = this_->GetWebServerUrl() + "/?_=" + std::to_string(esp_timer_get_time());
         // Set content type to prevent browser warnings
         httpd_resp_set_type(req, "text/html");
         httpd_resp_set_status(req, "302 Found");
@@ -570,6 +621,9 @@ void WifiConfigurationAp::StartWebServer()
             cJSON_AddNumberToObject(json, "max_tx_power", this_->max_tx_power_);
             cJSON_AddBoolToObject(json, "remember_bssid", this_->remember_bssid_);
             cJSON_AddBoolToObject(json, "sleep_mode", this_->sleep_mode_);
+            if (!this_->language_.empty()) {
+                cJSON_AddStringToObject(json, "language", this_->language_.c_str());
+            }
 
             // 发送JSON响应
             char *json_str = cJSON_PrintUnformatted(json);
@@ -596,35 +650,41 @@ void WifiConfigurationAp::StartWebServer()
         .handler = [](httpd_req_t *req) -> esp_err_t {
             char *buf;
             size_t buf_len = req->content_len;
+            if (buf_len == 0) {
+                SendJsonError(req, "400 Bad Request", "invalid_request", "Empty request body");
+                return ESP_OK;
+            }
             if (buf_len > 1024) {
-                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Payload too large");
-                return ESP_FAIL;
+                SendJsonError(req, "400 Bad Request", "payload_too_large", "Payload too large");
+                return ESP_OK;
             }
 
             buf = (char *)malloc(buf_len + 1);
             if (!buf) {
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to allocate memory");
-                return ESP_FAIL;
+                SendJsonError(req, "500 Internal Server Error", "internal_error", "Failed to allocate memory");
+                return ESP_OK;
             }
 
-            int ret = httpd_req_recv(req, buf, buf_len);
-            if (ret <= 0) {
+            int receive_result = ReadWifiRequestBody(buf, buf_len,
+                [req](char* destination, size_t remaining) {
+                    return httpd_req_recv(req, destination, remaining);
+                });
+            if (receive_result != 0) {
                 free(buf);
-                if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
-                    httpd_resp_send_408(req);
+                if (receive_result == HTTPD_SOCK_ERR_TIMEOUT) {
+                    SendJsonError(req, "408 Request Timeout", "request_timeout", "Request timed out");
                 } else {
-                    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Failed to receive request");
+                    SendJsonError(req, "400 Bad Request", "receive_failed", "Failed to receive request");
                 }
-                return ESP_FAIL;
+                return ESP_OK;
             }
-            buf[ret] = '\0';
 
             // 解析JSON数据
             cJSON *json = cJSON_Parse(buf);
             free(buf);
             if (!json) {
-                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
-                return ESP_FAIL;
+                SendJsonError(req, "400 Bad Request", "invalid_json", "Invalid JSON");
+                return ESP_OK;
             }
 
             // 获取当前对象
@@ -635,8 +695,8 @@ void WifiConfigurationAp::StartWebServer()
             esp_err_t err = nvs_open("wifi", NVS_READWRITE, &nvs);
             if (err != ESP_OK) {
                 cJSON_Delete(json);
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to open NVS");
-                return ESP_FAIL;
+                SendJsonError(req, "500 Internal Server Error", "nvs_error", "Failed to open NVS");
+                return ESP_OK;
             }
 
             // 保存OTA URL
@@ -656,8 +716,10 @@ void WifiConfigurationAp::StartWebServer()
                 err = esp_wifi_set_max_tx_power(this_->max_tx_power_);
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to set WiFi power: %d", err);
-                    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set WiFi power");
-                    return ESP_FAIL;
+                    nvs_close(nvs);
+                    cJSON_Delete(json);
+                    SendJsonError(req, "500 Internal Server Error", "tx_power_failed", "Failed to set WiFi power");
+                    return ESP_OK;
                 }
                 err = nvs_set_i8(nvs, "max_tx_power", this_->max_tx_power_);
                 if (err != ESP_OK) {
@@ -691,8 +753,8 @@ void WifiConfigurationAp::StartWebServer()
             cJSON_Delete(json);
 
             if (err != ESP_OK) {
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to save configuration");
-                return ESP_FAIL;
+                SendJsonError(req, "500 Internal Server Error", "save_failed", "Failed to save configuration");
+                return ESP_OK;
             }
 
             // 发送成功响应
@@ -711,14 +773,68 @@ void WifiConfigurationAp::StartWebServer()
     ESP_LOGI(TAG, "Web server started");
 }
 
+void WifiConfigurationAp::ScheduleAutoExit(uint64_t delay_ms)
+{
+    if (!auto_exit_timer_ || exit_triggered_.load(std::memory_order_acquire)) {
+        return;
+    }
+    esp_timer_stop(auto_exit_timer_);
+    esp_err_t err = esp_timer_start_once(auto_exit_timer_, delay_ms * 1000ULL);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to start auto-exit timer: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "Armed auto-exit timer for %llu ms", static_cast<unsigned long long>(delay_ms));
+    }
+}
+
+void WifiConfigurationAp::CancelAutoExit()
+{
+    if (auto_exit_timer_) {
+        esp_timer_stop(auto_exit_timer_);
+    }
+}
+
+void WifiConfigurationAp::TriggerExitAsync(uint32_t delay_ms)
+{
+    if (exit_triggered_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    auto* params = new ExitTaskParams{this, delay_ms};
+    BaseType_t created = xTaskCreate([](void* ctx) {
+        auto* p = static_cast<ExitTaskParams*>(ctx);
+        WifiConfigurationAp* self = p->self;
+        uint32_t wait_ms = p->delay_ms;
+        delete p;
+
+        if (wait_ms > 0) {
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        }
+        if (self->on_exit_requested_) {
+            self->on_exit_requested_();
+        }
+        vTaskDelete(NULL);
+    }, "exit_config_task", 8192, params, 5, NULL);
+    if (created != pdPASS) {
+        delete params;
+        exit_triggered_.store(false, std::memory_order_release);
+        ESP_LOGE(TAG, "Failed to create exit_config_task");
+    }
+}
+
 bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::string &password)
 {
     if (!wifi_credentials::Valid(ssid, password)) {
         ESP_LOGE(TAG, "Invalid WiFi credential length or PSK format");
+        last_error_code_ = "invalid_credentials";
+        last_error_message_ = "SSID must be 1-32 bytes; password must be empty, 8-63 bytes, or 64 hexadecimal digits";
         return false;
     }
     
-    is_connecting_ = true;
+    sta_associated_.store(false, std::memory_order_release);
+    last_disconnect_reason_.store(0, std::memory_order_release);
+    last_error_code_ = "connect_failed";
+    last_error_message_ = "Failed to connect to the Wi-Fi network.";
+    is_connecting_.store(true, std::memory_order_release);
     esp_wifi_scan_stop();
     xEventGroupClearBits(event_group_, WIFI_GOT_IP_BIT | WIFI_FAIL_BIT);
 
@@ -732,8 +848,10 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
     if (ret == ESP_OK) ret = esp_wifi_connect();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to connect to WiFi: %d", ret);
+        is_connecting_.store(false, std::memory_order_release);
         esp_wifi_disconnect();
-        is_connecting_ = false;
+        last_error_code_ = "connect_failed";
+        last_error_message_ = "Failed to start Wi-Fi connection.";
         return false;
     }
     ESP_LOGI(TAG, "Connecting to WiFi %s", ssid.c_str());
@@ -746,15 +864,21 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
         pdFALSE,
         pdMS_TO_TICKS(30000)
     );
-    // End failed/timed-out attempts as well, before allowing periodic scans.
+    const bool associated = sta_associated_.load(std::memory_order_acquire);
+    const uint8_t reason = last_disconnect_reason_.load(std::memory_order_acquire);
+    // Stop tracking provisioning disconnects before tearing down the test connection.
+    is_connecting_.store(false, std::memory_order_release);
     esp_wifi_disconnect();
-    is_connecting_ = false;
 
     if (bits & WIFI_GOT_IP_BIT) {
         ESP_LOGI(TAG, "Connected to WiFi %s", ssid.c_str());
         return true;
     } else {
-        ESP_LOGE(TAG, "Failed to connect to WiFi %s", ssid.c_str());
+        auto err = wifi_connect_error::ClassifyFailure((bits & WIFI_FAIL_BIT) != 0, associated, reason);
+        last_error_code_ = err.code;
+        last_error_message_ = err.message;
+        ESP_LOGE(TAG, "Failed to connect to WiFi %s (code=%s, reason=%u, associated=%d)",
+                 ssid.c_str(), last_error_code_, reason, associated ? 1 : 0);
         return false;
     }
 }
@@ -781,10 +905,16 @@ void WifiConfigurationAp::WifiEventHandler(void* arg, esp_event_base_t event_bas
         ESP_LOGI(TAG, "Station " MACSTR " left, AID=%d", MAC2STR(event->mac), event->aid);
     } else if (event_id == WIFI_EVENT_STA_CONNECTED) {
         ESP_LOGI(TAG, "Associated with WiFi, waiting for IP address");
+        if (self->is_connecting_.load(std::memory_order_acquire)) {
+            self->sta_associated_.store(true, std::memory_order_release);
+        }
     } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
         auto* event = static_cast<wifi_event_sta_disconnected_t*>(event_data);
         ESP_LOGW(TAG, "WiFi disconnected during provisioning: reason=%u", event->reason);
-        xEventGroupSetBits(self->event_group_, WIFI_FAIL_BIT);
+        if (self->is_connecting_.load(std::memory_order_acquire)) {
+            self->last_disconnect_reason_.store(event->reason, std::memory_order_release);
+            xEventGroupSetBits(self->event_group_, WIFI_FAIL_BIT);
+        }
     } else if (event_id == WIFI_EVENT_SCAN_DONE) {
         std::lock_guard<std::mutex> lock(self->mutex_);
         uint16_t ap_num = 0;
@@ -880,6 +1010,11 @@ void WifiConfigurationAp::Stop() {
 #endif
 
     // 停止定时器
+    if (auto_exit_timer_) {
+        esp_timer_stop(auto_exit_timer_);
+        esp_timer_delete(auto_exit_timer_);
+        auto_exit_timer_ = nullptr;
+    }
     if (scan_timer_) {
         esp_timer_stop(scan_timer_);
         esp_timer_delete(scan_timer_);

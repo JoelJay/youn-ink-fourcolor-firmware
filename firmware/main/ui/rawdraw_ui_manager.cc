@@ -252,7 +252,7 @@ RawDrawUiManager::RawDrawUiManager()
     ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
     ap_transfer_server_->SetStateCallback(
         [this](rawdraw::ApTransferServer::ServerState state, const std::string& message) {
-            if (!ap_transfer_renderer_) return;
+            if (!ap_transfer_renderer_ || !ap_transfer_server_->IsApMode()) return;
             bool should_refresh = false;
             switch (state) {
                 case rawdraw::ApTransferServer::kApStarted:
@@ -346,6 +346,11 @@ RawDrawUiManager::~RawDrawUiManager() {
         esp_timer_delete(gallery_slideshow_timer_);
         gallery_slideshow_timer_ = nullptr;
     }
+    if (wifi_handoff_timer_ != nullptr) {
+        esp_timer_stop(wifi_handoff_timer_);
+        esp_timer_delete(wifi_handoff_timer_);
+        wifi_handoff_timer_ = nullptr;
+    }
     ESP_LOGI(kTag, "RawDraw UI Manager destroyed");
 }
 
@@ -418,6 +423,17 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb) {
             ESP_LOGW(kTag, "Failed to create slideshow timer: %s", esp_err_to_name(ret));
         }
     }
+    if (wifi_handoff_timer_ == nullptr) {
+        esp_timer_create_args_t timer_args = {};
+        timer_args.callback = &RawDrawUiManager::OnWifiHandoffTimer;
+        timer_args.arg = this;
+        timer_args.dispatch_method = ESP_TIMER_TASK;
+        timer_args.name = "wifi_handoff";
+        esp_err_t ret = esp_timer_create(&timer_args, &wifi_handoff_timer_);
+        if (ret != ESP_OK) {
+            ESP_LOGW(kTag, "Failed to create WiFi handoff timer: %s", esp_err_to_name(ret));
+        }
+    }
     ArmGallerySlideshowTimer();
 
     // Clear and render initial frame
@@ -470,6 +486,9 @@ rawdraw::ThemeId RawDrawUiManager::GetRawDrawTheme() const {
 void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
     if (page == current_page_) {
         return;  // No change
+    }
+    if (current_page_ == RawDrawPageId::APTransfer && page != RawDrawPageId::APTransfer) {
+        CancelWifiHandoffTimer();
     }
 
     ESP_LOGI(kTag, "Switching page: %s -> %s",
@@ -679,6 +698,7 @@ void RawDrawUiManager::StopApTransferMode() {
 void RawDrawUiManager::ShowWifiConfigPage(const std::string& ssid,
                                           const std::string& password,
                                           const std::string& url) {
+    CancelWifiHandoffTimer();
     if (ap_transfer_renderer_) {
         ap_transfer_renderer_->SetInstructionContent("WiFi 配网",
                                                      ssid.empty() ? "ZecTrix" : ssid,
@@ -689,7 +709,85 @@ void RawDrawUiManager::ShowWifiConfigPage(const std::string& ssid,
         ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kWaitingForConnection,
                                         "192.168.4.1");
     }
-    SwitchPage(RawDrawPageId::APTransfer);
+    if (current_page_ != RawDrawPageId::APTransfer) {
+        SwitchPage(RawDrawPageId::APTransfer);
+    } else {
+        RequestActivePageRefresh();
+    }
+}
+
+void RawDrawUiManager::ShowWifiConnectingPage(const std::string& ssid) {
+    CancelWifiHandoffTimer();
+    if (current_page_ != RawDrawPageId::APTransfer) {
+        SetCurrentPageWithoutRender(RawDrawPageId::APTransfer);
+    }
+    if (ap_transfer_renderer_) {
+        ap_transfer_renderer_->SetInstructionContent("WiFi 连接中",
+                                                     ssid,
+                                                     "",
+                                                     "",
+                                                     "",
+                                                     "按任意键返回相册");
+        const std::string detail = ssid.empty() ? "正在加入已保存的 WiFi" : ("网络: " + ssid);
+        ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kWifiConnecting, detail);
+    }
+    RequestActivePageRefresh();
+}
+
+void RawDrawUiManager::ShowWifiConnectedPage(const std::string& ssid,
+                                             const std::string& ip_address) {
+    if (current_page_ != RawDrawPageId::APTransfer) {
+        SetCurrentPageWithoutRender(RawDrawPageId::APTransfer);
+    }
+    if (ap_transfer_renderer_) {
+        const std::string lan_url = ip_address.empty() ? "" : ("http://" + ip_address + "/");
+        ap_transfer_renderer_->SetInstructionContent("WiFi 已连接",
+                                                     ssid,
+                                                     "",
+                                                     lan_url,
+                                                     "",
+                                                     "即将进入相册 · 按任意键跳过");
+        const std::string detail = ssid.empty() ? "局域网传图服务已就绪" : ("网络: " + ssid);
+        ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kWifiConnected, detail);
+    }
+    ArmWifiHandoffTimer(5000);
+    RequestActivePageRefresh();
+}
+
+bool RawDrawUiManager::IsWifiHandoffVisible() const {
+    if (current_page_ != RawDrawPageId::APTransfer || IsApTransferModeRunning() || !ap_transfer_renderer_) {
+        return false;
+    }
+    const auto state = ap_transfer_renderer_->GetState();
+    return state == rawdraw::ApTransferRenderer::kWifiConnecting ||
+           state == rawdraw::ApTransferRenderer::kWifiConnected;
+}
+
+void RawDrawUiManager::OnWifiHandoffTimer(void* arg) {
+    auto* self = static_cast<RawDrawUiManager*>(arg);
+    if (self != nullptr) {
+        self->wifi_handoff_to_gallery_pending_.store(true, std::memory_order_release);
+    }
+}
+
+void RawDrawUiManager::ArmWifiHandoffTimer(int delay_ms) {
+    wifi_handoff_to_gallery_pending_.store(false, std::memory_order_release);
+    if (wifi_handoff_timer_ == nullptr) {
+        return;
+    }
+    esp_timer_stop(wifi_handoff_timer_);
+    const int64_t delay_us = static_cast<int64_t>(delay_ms) * 1000LL;
+    esp_err_t ret = esp_timer_start_once(wifi_handoff_timer_, delay_us);
+    if (ret != ESP_OK) {
+        ESP_LOGW(kTag, "Failed to start WiFi handoff timer: %s", esp_err_to_name(ret));
+    }
+}
+
+void RawDrawUiManager::CancelWifiHandoffTimer() {
+    wifi_handoff_to_gallery_pending_.store(false, std::memory_order_release);
+    if (wifi_handoff_timer_ != nullptr) {
+        esp_timer_stop(wifi_handoff_timer_);
+    }
 }
 
 bool RawDrawUiManager::StartLanHttpServer(const std::string& ip_address) {
@@ -711,6 +809,17 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     const bool navigation_click = IsNavigationClick(event);
     if (navigation_click && input_refresh_locked_.load(std::memory_order_acquire)) {
         ESP_LOGI(kTag, "Navigation click ignored until current refresh completes: type=%d", event.type);
+        return true;
+    }
+
+    if (IsWifiHandoffVisible() &&
+        (event.type == rawdraw::ButtonEvent::kUpClick ||
+         event.type == rawdraw::ButtonEvent::kDownClick ||
+         event.type == rawdraw::ButtonEvent::kBootClick ||
+         event.type == rawdraw::ButtonEvent::kBootLongPress)) {
+        ESP_LOGI(kTag, "Button press during WiFi handoff - switching to gallery");
+        CancelWifiHandoffTimer();
+        SwitchPage(RawDrawPageId::Gallery);
         return true;
     }
 
@@ -1458,6 +1567,12 @@ void RawDrawUiManager::OnTransientRefreshTimer(void* arg) {
 }
 
 void RawDrawUiManager::PumpClockRefresh() {
+    if (wifi_handoff_to_gallery_pending_.exchange(false, std::memory_order_acq_rel)) {
+        if (IsWifiHandoffVisible()) {
+            ESP_LOGI(kTag, "WiFi handoff confirmation delay elapsed - switching to gallery");
+            SwitchPage(RawDrawPageId::Gallery);
+        }
+    }
     const bool page_pending = active_page_refresh_pending_.exchange(false, std::memory_order_acq_rel);
     const bool transient_pending = transient_refresh_pending_.exchange(false, std::memory_order_acq_rel);
     const bool slideshow_pending = gallery_slideshow_pending_.exchange(false, std::memory_order_acq_rel);

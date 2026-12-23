@@ -153,7 +153,7 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
             bool is_url = (strncmp(line, "http://", 7) == 0);
             const lv_font_t* use_font = is_url ? title_font_ : font_;
             
-            DrawText(fb, width, left_margin + 75,
+            DrawText(fb, width, left_margin,
                      InkCenteredTextTopY(use_font, line, y, 0),
                      line, use_font, is_url ? accent : text);
         }
@@ -197,6 +197,12 @@ void ApTransferRenderer::RenderStatus(uint8_t* fb, int width, int height) {
         case kError:
             status_text = "传输失败";
             break;
+        case kWifiConnecting:
+            status_text = "正在连接 WiFi...";
+            break;
+        case kWifiConnected:
+            status_text = "WiFi 已连接";
+            break;
         default:
             break;
     }
@@ -229,12 +235,19 @@ void ApTransferRenderer::RenderStatus(uint8_t* fb, int width, int height) {
         DrawRect(fb, width, {bar_x + 2, bar_y + 2, bar_w / 4, bar_h - 4}, accent);
     }
 
-    const std::string ip = LooksLikeIpv4(status_message_) ? status_message_ : kDefaultApIp;
-    const std::string url = url_text_.empty() ? ("http://" + ip) : url_text_;
-    const int url_w = MeasureTextWidth(url.c_str(), font_);
-    DrawText(fb, width, (width - url_w) / 2,
-             InkCenteredTextTopY(font_, url.c_str(), height - 62, 0),
-             url.c_str(), font_, accent);
+    if (state_ != kWifiConnecting) {
+        const std::string ip = LooksLikeIpv4(status_message_) ? status_message_ : kDefaultApIp;
+        const std::string url = url_text_.empty()
+            ? (state_ == kWifiConnected ? std::string() : ("http://" + ip))
+            : url_text_;
+        if (!url.empty()) {
+            const lv_font_t* url_font = (state_ == kWifiConnected) ? title_font_ : font_;
+            const int url_w = MeasureTextWidth(url.c_str(), url_font);
+            DrawText(fb, width, (width - url_w) / 2,
+                     InkCenteredTextTopY(url_font, url.c_str(), height - 62, 0),
+                     url.c_str(), url_font, accent);
+        }
+    }
 
     // Bottom hint
     const int bottom_y = height - 30;
