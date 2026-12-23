@@ -246,6 +246,7 @@ bool ApTransferServer::StartLan(const std::string& ip_address) {
         return false;
     }
     running_ = true;
+    NoteHttpActivity();
     NotifyState(kApStarted, ap_ip_);
     return true;
 }
@@ -337,6 +338,7 @@ void ApTransferServer::Stop() {
 
     running_ = false;
     mode_ = TransferMode::kNone;
+    last_http_activity_us_.store(0, std::memory_order_release);
     NotifyState(kStopped, "Server stopped");
 
 }
@@ -540,11 +542,27 @@ bool ApTransferServer::StartHttpServer() {
     };
     if (httpd_register_uri_handler(server_, &photo_show_uri) != ESP_OK) return false;
 
+    NoteHttpActivity();
     ESP_LOGI(kTag, "HTTP server started at http://%s/", ap_ip_.c_str());
     return true;
 }
 
+void ApTransferServer::NoteHttpActivity() {
+    last_http_activity_us_.store(esp_timer_get_time(), std::memory_order_release);
+}
+
+int64_t ApTransferServer::GetIdleDurationMs() const {
+    const int64_t last_us = last_http_activity_us_.load(std::memory_order_acquire);
+    if (last_us <= 0) return 0;
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us <= last_us) return 0;
+    return (now_us - last_us) / 1000LL;
+}
+
 esp_err_t ApTransferServer::IndexHandler(httpd_req_t* req) {
+    if (auto* self = static_cast<ApTransferServer*>(req->user_ctx)) {
+        self->NoteHttpActivity();
+    }
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "Connection", "close");
@@ -555,6 +573,9 @@ esp_err_t ApTransferServer::IndexHandler(httpd_req_t* req) {
 
 esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
     auto* self = static_cast<ApTransferServer*>(req->user_ctx);
+    if (self) {
+        self->NoteHttpActivity();
+    }
     
     self->NotifyState(kReceivingImage, "Receiving image...");
 
@@ -655,6 +676,9 @@ esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
 
 esp_err_t ApTransferServer::StatusHandler(httpd_req_t* req) {
     auto* self = static_cast<ApTransferServer*>(req->user_ctx);
+    if (self) {
+        self->NoteHttpActivity();
+    }
     const char* mode = "ap";
     const char* ip = kApIp;
     if (self != nullptr) {
@@ -671,6 +695,9 @@ esp_err_t ApTransferServer::StatusHandler(httpd_req_t* req) {
 
 esp_err_t ApTransferServer::SettingsHandler(httpd_req_t* req) {
     auto* self = static_cast<ApTransferServer*>(req->user_ctx);
+    if (self) {
+        self->NoteHttpActivity();
+    }
     Settings nvs(kGalleryNamespace, req->method == HTTP_POST);
     int interval = nvs.GetInt(kSlideshowIntervalKey, 5);
     bool close_service = false;
@@ -742,6 +769,9 @@ esp_err_t ApTransferServer::SettingsHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::PhotosHandler(httpd_req_t* req) {
+    if (auto* self = static_cast<ApTransferServer*>(req->user_ctx)) {
+        self->NoteHttpActivity();
+    }
     cJSON* root = cJSON_CreateObject();
     cJSON* photos = cJSON_CreateArray();
     if (!root || !photos) {
@@ -785,6 +815,9 @@ esp_err_t ApTransferServer::PhotosHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::PhotoHandler(httpd_req_t* req) {
+    if (auto* self = static_cast<ApTransferServer*>(req->user_ctx)) {
+        self->NoteHttpActivity();
+    }
     char query[64] = {};
     char id[16] = {};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
@@ -840,6 +873,9 @@ esp_err_t ApTransferServer::PhotoHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::PhotoMetaHandler(httpd_req_t* req) {
+    if (auto* self = static_cast<ApTransferServer*>(req->user_ctx)) {
+        self->NoteHttpActivity();
+    }
     cJSON* root = ReadJsonBody(req);
     if (!root) {
         SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}");
@@ -879,6 +915,9 @@ esp_err_t ApTransferServer::PhotoMetaHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::PhotoMoveHandler(httpd_req_t* req) {
+    if (auto* self = static_cast<ApTransferServer*>(req->user_ctx)) {
+        self->NoteHttpActivity();
+    }
     cJSON* root = ReadJsonBody(req);
     if (!root) {
         SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}");
@@ -900,6 +939,9 @@ esp_err_t ApTransferServer::PhotoMoveHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::PhotoShowHandler(httpd_req_t* req) {
+    if (auto* self = static_cast<ApTransferServer*>(req->user_ctx)) {
+        self->NoteHttpActivity();
+    }
     cJSON* root = ReadJsonBody(req);
     if (!root) {
         SendJson(req, "{\"success\":false,\"error\":\"bad_json\"}");

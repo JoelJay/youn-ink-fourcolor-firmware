@@ -2,6 +2,7 @@
 #define _APPLICATION_H_
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string_view>
@@ -53,6 +54,10 @@ private:
 
     std::atomic<DeviceState> state_{kDeviceStateUnknown};
     std::atomic<bool> wifi_connected_{false};
+    std::atomic<bool> network_requested_{false};
+    std::atomic<bool> user_interacted_{false};
+    std::atomic<bool> scheduled_sleep_pending_{false};
+    bool lan_http_was_running_ = false;
     AudioService audio_service_;
     std::unique_ptr<ui::RawDrawUiManager> rawdraw_ui_manager_;
     esp_timer_handle_t sleep_timer_ = nullptr;
@@ -61,6 +66,12 @@ private:
     void EnterScheduledSleep();
     void EnterManualSleep();
     void NoteButtonActivity();
+    void ResetIdleSleepTimer();
+    void EnsureNetworkStarted();
+    void SaveGalleryStateToRtc();
+    bool RestoreGalleryStateFromRtc();
+    void WaitForDisplayRefreshComplete(uint32_t timeout_ms = 120000);
+    void CheckLanHttpServerIdleTimeout();
     void EnterWifiConfigMode();
 };
 

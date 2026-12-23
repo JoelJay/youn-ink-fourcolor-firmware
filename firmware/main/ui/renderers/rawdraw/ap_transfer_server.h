@@ -13,6 +13,8 @@
 #ifndef AP_TRANSFER_SERVER_H
 #define AP_TRANSFER_SERVER_H
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <functional>
 #include <esp_http_server.h>
@@ -43,6 +45,8 @@ public:
     bool IsRunning() const { return server_ != nullptr; }
     bool IsApMode() const { return mode_ == TransferMode::kAp; }
     bool IsLanMode() const { return mode_ == TransferMode::kLan; }
+    int64_t GetLastHttpActivityUs() const { return last_http_activity_us_.load(std::memory_order_acquire); }
+    int64_t GetIdleDurationMs() const;
 
     // State callback
     enum ServerState {
@@ -78,6 +82,9 @@ private:
     TaskHandle_t start_task_ = nullptr;
     std::string ap_ip_ = "192.168.4.1";
     TransferMode mode_ = TransferMode::kNone;
+    std::atomic<int64_t> last_http_activity_us_{0};
+
+    void NoteHttpActivity();
 
     std::function<void(ServerState, const std::string&)> state_callback_;
     std::function<void(const char* photo_id)> image_received_callback_;
