@@ -40,11 +40,13 @@ public:
     ui::RawDrawUiManager* GetRawDrawUiManager() { return rawdraw_ui_manager_.get(); }
     void UpdateStatusBarForUi();
     void OnUpClick();
+    void OnUpDoubleClick();
     void OnDownClick();
     void OnUpLongPress();
     void OnDownLongPress();
     void OnWifiConfigComboLongPress();
     void OnBootClick();
+    void OnBootDoubleClick();
     void OnBootLongPress();
 
 private:

@@ -18,6 +18,7 @@
  */
 
 #include "settings_renderer.h"
+#include "rawdraw/components/footer_bar.h"
 #include "rawdraw/layout_utils.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/style.h"
@@ -450,7 +451,7 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
     const PaintStyle border_style = theme.Style(ThemeToken::Border);
     const PaintStyle selected_style = theme.Component(ComponentRole::SettingsSelected);
     const int body_top = Style::kStatusBarHeight;
-    const int body_bottom = height - 3;
+    const int body_bottom = height - Style::kFooterBarHeight;
     const int content_x = kSettingsNavDividerX + 16;
     const int content_right = width - 20;
     const int row_h = kSettingsTableRowH;
@@ -574,6 +575,12 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
             DrawRect(fb, width, {track_x - 2, thumb_y, 4, thumb_h}, selected_style.border);
         }
     }
+
+    FooterBar footer;
+    footer.SetBounds(width, height);
+    footer.SetText("UP/DN选择", "BOOT确认", "长按UP返回");
+    footer.Draw(fb, width, height);
+
     const int64_t now = esp_timer_get_time();
 
     // === About dialog overlay (if active) ===
@@ -995,14 +1002,6 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
             return true;
         }
 
-        case ButtonEvent::kUpLongPress:
-            // Scroll to top
-            scroll_offset_ = 0;
-            selected_index_ = GetFirstSelectableIndex();
-            first_visible_index_ = selected_index_;
-            needs_full_refresh_ = true;
-            return true;
-
         case ButtonEvent::kBootClick:
             // Toggle checkbox, trigger action, or navigate
             if (selected_index_ >= 0 &&
@@ -1023,20 +1022,6 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
                 }
             }
             break;
-
-        case ButtonEvent::kDownLongPress: {
-            // Scroll to bottom
-            selected_index_ = GetLastSelectableIndex();
-            first_visible_index_ = selected_index_;
-            for (int shown = 1; shown < kVisibleOptionCount; ++shown) {
-                int prev = FindPrevSelectable(first_visible_index_);
-                if (prev == first_visible_index_) break;
-                first_visible_index_ = prev;
-            }
-            EnsureSelectionVisible();
-            needs_full_refresh_ = true;
-            return true;
-        }
 
         default:
             break;
@@ -1088,6 +1073,29 @@ void SettingsRenderer::UpdateChecked(int index, bool checked) {
     if (index >= 0 && index < static_cast<int>(items_.size())) {
         items_[index].checked = checked;
         needs_full_refresh_ = true;
+    }
+}
+
+int SettingsRenderer::FindItemIndexByLabel(const std::string& label) const {
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+        if (items_[i].label == label && items_[i].type != SettingsItemType::Section) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void SettingsRenderer::UpdateItemByLabel(const std::string& label, const std::string& value) {
+    const int index = FindItemIndexByLabel(label);
+    if (index >= 0) {
+        UpdateItem(index, value);
+    }
+}
+
+void SettingsRenderer::UpdateCheckedByLabel(const std::string& label, bool checked) {
+    const int index = FindItemIndexByLabel(label);
+    if (index >= 0) {
+        UpdateChecked(index, checked);
     }
 }
 

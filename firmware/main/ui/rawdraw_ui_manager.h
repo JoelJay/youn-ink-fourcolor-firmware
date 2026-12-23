@@ -285,11 +285,13 @@ public:
      * @brief Update a settings item value
      */
     void UpdateSettingsItem(int index, const std::string& value);
+    void UpdateSettingsItemByLabel(const std::string& label, const std::string& value);
 
     /**
      * @brief Update a settings item checkbox state
      */
     void UpdateSettingsChecked(int index, bool checked);
+    void UpdateSettingsCheckedByLabel(const std::string& label, bool checked);
 
     /**
      * @brief Switch and persist the global RawDraw theme.

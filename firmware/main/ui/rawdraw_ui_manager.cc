@@ -16,6 +16,7 @@
 #include "components/78__xiaozhi-fonts/include/fa_settings.h"  // for icon macros
 #include "lvgl.h"
 #include "settings.h"
+#include "wifi_manager.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -84,7 +85,9 @@ int64_t MsUntilNextMinuteBoundary() {
 bool IsNavigationClick(const rawdraw::ButtonEvent& event) {
     return event.type == rawdraw::ButtonEvent::kUpClick ||
            event.type == rawdraw::ButtonEvent::kDownClick ||
-           event.type == rawdraw::ButtonEvent::kBootClick;
+           event.type == rawdraw::ButtonEvent::kBootClick ||
+           event.type == rawdraw::ButtonEvent::kUpDoubleClick ||
+           event.type == rawdraw::ButtonEvent::kBootDoubleClick;
 }
 
 void DrawBatteryIcon(uint8_t* fb, int width, int x, int y, int level, bool vertical) {
@@ -305,7 +308,7 @@ RawDrawUiManager::RawDrawUiManager()
     });
     ap_transfer_server_->SetSettingsChangedCallback([this](int slideshow_interval_minutes) {
         SetGallerySlideshowIntervalMinutes(slideshow_interval_minutes);
-        UpdateSettingsItem(3, slideshow_interval_minutes <= 0
+        UpdateSettingsItemByLabel("轮播间隔", slideshow_interval_minutes <= 0
             ? std::string("关闭")
             : std::to_string(slideshow_interval_minutes) + "min");
         RequestActivePageRefresh();
@@ -472,14 +475,33 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
         return;  // No change
     }
 
+    const RawDrawPageId previous_page = current_page_;
     ESP_LOGI(kTag, "Switching page: %s -> %s",
-             GetPageTitle(current_page_), GetPageTitle(page));
+             GetPageTitle(previous_page), GetPageTitle(page));
+
+    if (quick_switch_open_) {
+        quick_switch_open_ = false;
+        quick_switch_backing_.clear();
+    }
 
     // Initialize the new page renderer
     InitRenderer(page);
 
-    // Switch current page
+    // Switch current page before AP teardown so synchronous WifiConfigModeExit
+    // or ApTransferServer::kStopped callbacks do not bounce back to Gallery.
     current_page_ = page;
+
+    if (previous_page == RawDrawPageId::APTransfer) {
+        if (ap_transfer_server_ && ap_transfer_server_->IsApMode()) {
+            ESP_LOGI(kTag, "Leaving APTransfer page - stopping AP transfer server");
+            ap_transfer_server_->Stop();
+        }
+        if (WifiManager::GetInstance().IsConfigMode()) {
+            ESP_LOGI(kTag, "Leaving APTransfer page - stopping WiFi config AP and restoring station");
+            WifiManager::GetInstance().StartStation();
+        }
+    }
+
     if (page_switch_cb_) {
         page_switch_cb_(page);
     }
@@ -792,6 +814,7 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         }
         if (fb) {
             if (mutex) xSemaphoreGive(mutex);
+            input_refresh_locked_.store(true, std::memory_order_release);
             RefreshRect(GetQuickSwitchBounds(), false);
         } else if (mutex) {
             xSemaphoreGive(mutex);
@@ -1630,9 +1653,23 @@ void RawDrawUiManager::UpdateSettingsItem(int index, const std::string& value) {
     }
 }
 
+void RawDrawUiManager::UpdateSettingsItemByLabel(const std::string& label, const std::string& value) {
+    if (settings_renderer_) {
+        settings_renderer_->UpdateItemByLabel(label, value);
+        settings_renderer_->MarkFullRefresh();
+    }
+}
+
 void RawDrawUiManager::UpdateSettingsChecked(int index, bool checked) {
     if (settings_renderer_) {
         settings_renderer_->UpdateChecked(index, checked);
+        settings_renderer_->MarkFullRefresh();
+    }
+}
+
+void RawDrawUiManager::UpdateSettingsCheckedByLabel(const std::string& label, bool checked) {
+    if (settings_renderer_) {
+        settings_renderer_->UpdateCheckedByLabel(label, checked);
         settings_renderer_->MarkFullRefresh();
     }
 }
