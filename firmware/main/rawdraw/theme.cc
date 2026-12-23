@@ -361,12 +361,26 @@ void DrawStyledRoundRect(uint8_t* fb, int width, int height, const Rect& r, int 
         DrawRoundRect(fb, width, height, r, radius, panel_style.bg, panel_style.border, panel_style.border_width);
         return;
     }
-    DrawRoundRect(fb, width, height, r, radius, panel_style.bg, panel_style.border, panel_style.border_width);
-    const Rect inner = {r.x + static_cast<int>(panel_style.border_width),
-                        r.y + static_cast<int>(panel_style.border_width),
-                        r.w - static_cast<int>(panel_style.border_width) * 2,
-                        r.h - static_cast<int>(panel_style.border_width) * 2};
-    DrawStyledRect(fb, width, inner, panel_style);
+
+    int max_radius = std::min(r.w, r.h) / 2;
+    int clamped_radius = std::min(radius, max_radius);
+    if (clamped_radius < 0) clamped_radius = 0;
+
+    if (height <= 0) height = 300;
+    SetFramebufferHeightHint(height);
+
+    const Rect clipped = clamp_rect(r, width, height);
+    for (int y = clipped.y; y < clipped.y + clipped.h; ++y) {
+        for (int x = clipped.x; x < clipped.x + clipped.w; ++x) {
+            if (point_in_rounded_rect(x, y, r, clamped_radius)) {
+                set_pixel(fb, width, x, y, DitherColor(panel_style.dither, panel_style, x, y));
+            }
+        }
+    }
+
+    if (panel_style.border_width > 0) {
+        DrawRoundRectBorder(fb, width, height, r, clamped_radius, panel_style.border_width, panel_style.border);
+    }
 }
 
 void DrawStyledBorder(uint8_t* fb, int width, const Rect& r, const PaintStyle& style) {

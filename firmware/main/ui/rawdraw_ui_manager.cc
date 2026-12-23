@@ -888,6 +888,9 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
                  calendar_renderer_->GetYear(), calendar_renderer_->GetMonth());
         status_bar_data_.central_text = buf;
     }
+    if (current_page_ == RawDrawPageId::APTransfer && ap_transfer_renderer_) {
+        status_bar_data_.central_text = ap_transfer_renderer_->GetTitle();
+    }
 
     // Draw the active page content in the content area
     auto* renderer = GetActiveRenderer();
@@ -1239,14 +1242,14 @@ rawdraw::Rect RawDrawUiManager::GetQuickSwitchBounds() const {
 
 void RawDrawUiManager::SnapshotQuickSwitchBacking(uint8_t* fb) {
     if (!fb || width_ <= 0 || height_ <= 0) return;
-    const size_t bytes_per_row = static_cast<size_t>((width_ + 7) / 8);
+    const size_t bytes_per_row = static_cast<size_t>((width_ * 2 + 7) >> 3);
     const size_t frame_bytes = bytes_per_row * static_cast<size_t>(height_);
     quick_switch_backing_.assign(fb, fb + frame_bytes);
 }
 
 void RawDrawUiManager::RestoreQuickSwitchBacking(uint8_t* fb) {
     if (!fb || quick_switch_backing_.empty()) return;
-    const size_t bytes_per_row = static_cast<size_t>((width_ + 7) / 8);
+    const size_t bytes_per_row = static_cast<size_t>((width_ * 2 + 7) >> 3);
     const size_t frame_bytes = bytes_per_row * static_cast<size_t>(height_);
     if (quick_switch_backing_.size() != frame_bytes) return;
     memcpy(fb, quick_switch_backing_.data(), frame_bytes);

@@ -253,7 +253,7 @@ void DrawCircleBorder(uint8_t* fb, int width, const Point& center, int radius, i
 // Rounded Rectangle Drawing
 // ============================================================
 
-static bool point_in_rounded_rect(int px, int py, const Rect& r, int radius) {
+bool point_in_rounded_rect(int px, int py, const Rect& r, int radius) {
     if (px < r.x || py < r.y || px >= r.x + r.w || py >= r.y + r.h) {
         return false;
     }
