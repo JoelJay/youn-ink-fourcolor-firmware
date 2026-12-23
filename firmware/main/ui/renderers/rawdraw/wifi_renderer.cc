@@ -372,7 +372,7 @@ void WifiRenderer::DrawSignalBars(uint8_t* fb, int width, int x, int y,
                                    int bar_count, int signal_pct) {
     const auto& theme = ThemeManager::Get();
     const Color active_color = theme.ColorFor(ThemeToken::SuccessLike);
-    const Color inactive_bg = theme.ColorFor(ThemeToken::BackgroundSecondary);
+    const Color inactive_bg = theme.Style(ThemeToken::BackgroundSecondary).bg;
     const Color border = theme.ColorFor(ThemeToken::Border);
     const int bar_w = 6;
     const int bar_gap = 3;

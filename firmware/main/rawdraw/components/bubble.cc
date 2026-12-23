@@ -43,21 +43,21 @@ void Bubble::ApplyDefaultStyle() {
     switch (align_) {
         case BubbleAlign::Left:
             // AI/system messages: themed surface with readable border
-            fill_color_ = theme.ColorFor(ThemeToken::BackgroundPrimary);
+            fill_color_ = theme.Style(ThemeToken::BackgroundPrimary).bg;
             text_color_ = theme.ColorFor(ThemeToken::TextPrimary);
             border_color_ = theme.ColorFor(ThemeToken::Border);
             border_width_ = theme.Component(ComponentRole::CardDefault).border_width;
             break;
         case BubbleAlign::Right:
             // User messages: accent/selected block with inverse text where needed
-            fill_color_ = theme.ColorFor(ThemeToken::Selected);
+            fill_color_ = theme.Style(ThemeToken::Selected).bg;
             text_color_ = theme.Component(ComponentRole::ButtonSelected).fg;
             border_color_ = theme.Component(ComponentRole::ButtonSelected).border;
             border_width_ = 0;
             break;
         case BubbleAlign::Center:
             // System notifications: minimal styling
-            fill_color_ = theme.ColorFor(ThemeToken::BackgroundPrimary);
+            fill_color_ = theme.Style(ThemeToken::BackgroundPrimary).bg;
             text_color_ = theme.ColorFor(ThemeToken::TextSecondary);
             border_color_ = fill_color_;  // No visible border
             border_width_ = 0;

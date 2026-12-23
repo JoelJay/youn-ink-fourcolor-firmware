@@ -4,7 +4,13 @@
  */
 
 #include "theme.h"
+#if defined(__has_include)
+#if __has_include("sdkconfig.h")
 #include "sdkconfig.h"
+#endif
+#else
+#include "sdkconfig.h"
+#endif
 #include <algorithm>
 #include <cstring>
 
@@ -258,6 +264,7 @@ const ThemeDefinition& ThemeManager::GetTheme(ThemeId id) const {
 }
 
 bool ThemeManager::SetTheme(ThemeId id) {
+    (void)id;
     // Runtime theme switching is intentionally collapsed to Nintendo Pop for
     // now. Older firmware may have persisted keys such as "candy_pop"; keep
     // the old definitions below for future revival, but never activate them
@@ -271,9 +278,13 @@ bool ThemeManager::SetThemeByKey(const char* key) {
 }
 
 PaintStyle ThemeManager::Style(ThemeToken token) const {
+    return Style(current_, token);
+}
+
+PaintStyle ThemeManager::Style(ThemeId id, ThemeToken token) const {
     const int i = static_cast<int>(token);
-    if (i < 0 || i >= kTokenCount) return NormalizeForPanel(Current().tokens[0]);
-    return NormalizeForPanel(Current().tokens[i]);
+    if (i < 0 || i >= kTokenCount) return NormalizeForPanel(GetTheme(id).tokens[0]);
+    return NormalizeForPanel(GetTheme(id).tokens[i]);
 }
 
 PaintStyle ThemeManager::Component(ComponentRole role) const {
@@ -309,8 +320,26 @@ PaintStyle ThemeManager::Component(ComponentRole role) const {
     }
 }
 
+Color ThemeManager::InkOn(ThemeToken token, Color surface) const {
+    return InkOn(current_, token, surface);
+}
+
+Color ThemeManager::InkOn(ThemeId id, ThemeToken token, Color surface) const {
+    const PaintStyle style = Style(id, token);
+    if (style.fg != surface) return style.fg;
+    if (style.bg != surface) return style.bg;
+    if (style.border != surface) return style.border;
+    const Color primary_ink = Style(id, ThemeToken::TextPrimary).fg;
+    if (primary_ink != surface) return primary_ink;
+    return surface == BLACK ? WHITE : BLACK;
+}
+
 Color ThemeManager::ColorFor(ThemeToken token) const {
-    return Style(token).fg;
+    return InkOn(token, Style(ThemeToken::BackgroundPrimary).bg);
+}
+
+Color ThemeManager::ColorFor(ThemeId id, ThemeToken token) const {
+    return InkOn(id, token, Style(id, ThemeToken::BackgroundPrimary).bg);
 }
 
 int ThemeManager::ThemeCount() {

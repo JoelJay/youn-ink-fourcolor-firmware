@@ -231,7 +231,7 @@ RawDrawUiManager::RawDrawUiManager()
     , clock_(rawdraw::kClockX, rawdraw::kClockY, &font_zectrix_16_1)
     , voice_wakeup_state_() {
     // Create renderers
-    clock_.SetColor(rawdraw::ThemeManager::Get().Style(rawdraw::ThemeToken::Accent).fg);
+    clock_.SetColor(rawdraw::ThemeManager::Get().ColorFor(rawdraw::ThemeToken::Accent));
     chat_renderer_ = std::make_unique<rawdraw::ChatRenderer>();
     ebook_renderer_ = std::make_unique<rawdraw::EbookRenderer>();
     wifi_renderer_ = std::make_unique<rawdraw::WifiRenderer>();
@@ -372,7 +372,7 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb) {
         Settings settings("display", false);
         const std::string key = settings.GetString(kRawDrawThemeNvsKey, "industrial");
         rawdraw::ThemeManager::Get().SetThemeByKey(key.c_str());
-        clock_.SetColor(rawdraw::ThemeManager::Get().Style(rawdraw::ThemeToken::Accent).fg);
+        clock_.SetColor(rawdraw::ThemeManager::Get().ColorFor(rawdraw::ThemeToken::Accent));
     }
 
     // Initialize the current page renderer
@@ -449,7 +449,7 @@ void RawDrawUiManager::MarkAllRenderersFullRefresh() {
 
 void RawDrawUiManager::SetRawDrawTheme(rawdraw::ThemeId theme_id) {
     rawdraw::ThemeManager::Get().SetTheme(theme_id);
-    clock_.SetColor(rawdraw::ThemeManager::Get().Style(rawdraw::ThemeToken::Accent).fg);
+    clock_.SetColor(rawdraw::ThemeManager::Get().ColorFor(rawdraw::ThemeToken::Accent));
     {
         Settings settings("display", true);
         settings.SetString(kRawDrawThemeNvsKey, rawdraw::ThemeManager::Key(theme_id));
@@ -936,7 +936,7 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
     const auto& theme = ThemeManager::Get();
     const PaintStyle bg_style = theme.Style(ThemeToken::BackgroundPrimary);
     const PaintStyle text_style = theme.Style(ThemeToken::TextPrimary);
-    const PaintStyle accent_style = theme.Style(ThemeToken::Accent);
+    const Color accent_color = theme.ColorFor(ThemeToken::Accent);
     const PaintStyle border_style = theme.Style(ThemeToken::Border);
     const PaintStyle danger_style = theme.Style(ThemeToken::Danger);
 
@@ -977,7 +977,7 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
     if (status_bar_data_.bluetooth_enabled) {
         const char* bt_icon = FA_SETTINGS_BLUETOOTH;
         const int bt_y = InkCenteredTextTopY(&fa_settings_16, bt_icon, center_y, 0);
-        DrawStyledText(fb, width, left_content_x, bt_y, bt_icon, &fa_settings_16, accent_style, height);
+        DrawText(fb, width, left_content_x, bt_y, bt_icon, &fa_settings_16, accent_color, height);
         left_content_x += MeasureTextWidth(bt_icon, &fa_settings_16) + 8;
     }
 
@@ -1028,7 +1028,7 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
 
     // Time on right side
     const int clock_w = MiniTimeWidth(time_str);
-    DrawMiniTimeText(fb, width, right_x - clock_w, center_y - 5, time_str, accent_style.fg);
+    DrawMiniTimeText(fb, width, right_x - clock_w, center_y - 5, time_str, accent_color);
     right_x = right_x - clock_w - 6;
 
     const char* title = !status_bar_data_.central_text.empty()

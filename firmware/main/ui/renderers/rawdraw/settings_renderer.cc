@@ -81,16 +81,6 @@ constexpr int kSettingsTableTop = Style::kStatusBarHeight + kSettingsContentTopG
 // the end of SettingsRenderer::Render(), to remove this extra top layer.
 constexpr bool kSettingsLayoutDebugOverlayEnabled = false;
 
-Color TokenInkOnPaper(ThemeToken token) {
-    const PaintStyle style = ThemeManager::Get().Style(token);
-    // Accent/Danger/Progress tokens are full paint styles: fg is intended for
-    // text drawn on their colored bg. On white paper, the visible semantic ink
-    // is the colored bg/border instead.
-    if (style.bg != WHITE) return style.bg;
-    if (style.border != WHITE) return style.border;
-    return style.fg;
-}
-
 std::string FitTextToWidth(const std::string& text, const lv_font_t* font, int max_width) {
     if (!font || max_width <= 0 || text.empty()) return "";
     if (MeasureTextWidth(text.c_str(), font) <= max_width) return text;
@@ -654,7 +644,7 @@ void SettingsRenderer::RenderItem(uint8_t* fb, int width, int y,
     const auto& theme = ThemeManager::Get();
     const PaintStyle text_style = theme.Style(ThemeToken::TextPrimary);
     const PaintStyle selected_style = theme.Component(ComponentRole::SettingsSelected);
-    const Color action_color = TokenInkOnPaper(item.label == "关机" ? ThemeToken::Danger : ThemeToken::Accent);
+    const Color action_color = theme.ColorFor(item.label == "关机" ? ThemeToken::Danger : ThemeToken::Accent);
     // The selected setting row uses a compact left rail instead of a full
     // filled background, so row content must stay readable on white paper.
     const Color fg_color = text_style.fg;
@@ -1185,7 +1175,7 @@ void SettingsRenderer::RenderAboutDialog(uint8_t* fb, int width, int height) {
     const Color text = theme.ColorFor(ThemeToken::TextPrimary);
     const Color secondary = theme.ColorFor(ThemeToken::TextSecondary);
     const Color border = theme.ColorFor(ThemeToken::Border);
-    const Color accent = TokenInkOnPaper(ThemeToken::Accent);
+    const Color accent = theme.ColorFor(ThemeToken::Accent);
     const int dialog_w = 316;
     const int dialog_h = 210;
     const int dialog_x = (width - dialog_w) / 2;
@@ -1265,8 +1255,8 @@ void SettingsRenderer::RenderStorageDialog(uint8_t* fb, int width, int height) {
     const Color secondary = theme.ColorFor(ThemeToken::TextSecondary);
     const Color border = theme.ColorFor(ThemeToken::Border);
     const PaintStyle track_style = theme.Style(ThemeToken::BackgroundPrimary);
-    const Color accent = TokenInkOnPaper(ThemeToken::Accent);
-    const Color progress_fill = TokenInkOnPaper(ThemeToken::ProgressFill);
+    const Color accent = theme.ColorFor(ThemeToken::Accent);
+    const Color progress_fill = theme.ColorFor(ThemeToken::ProgressFill);
     const int dialog_w = 316;
     const int dialog_h = 180;
     const int dialog_x = (width - dialog_w) / 2;
@@ -1361,8 +1351,8 @@ void SettingsRenderer::RenderVolumeDialog(uint8_t* fb, int width, int height) {
     const Color secondary = theme.ColorFor(ThemeToken::TextSecondary);
     const Color border = theme.ColorFor(ThemeToken::Border);
     const PaintStyle track_style = theme.Style(ThemeToken::BackgroundPrimary);
-    const Color accent = TokenInkOnPaper(ThemeToken::Accent);
-    const Color progress_fill = TokenInkOnPaper(ThemeToken::ProgressFill);
+    const Color accent = theme.ColorFor(ThemeToken::Accent);
+    const Color progress_fill = theme.ColorFor(ThemeToken::ProgressFill);
     const int dialog_w = 292;
     const int dialog_h = 166;
     const int dialog_x = (width - dialog_w) / 2;
@@ -1425,7 +1415,7 @@ void SettingsRenderer::RenderServerDialog(uint8_t* fb, int width, int height) {
     const Color text = theme.ColorFor(ThemeToken::TextPrimary);
     const Color secondary = theme.ColorFor(ThemeToken::TextSecondary);
     const Color border = theme.ColorFor(ThemeToken::Border);
-    const Color danger = TokenInkOnPaper(ThemeToken::Danger);
+    const Color danger = theme.ColorFor(ThemeToken::Danger);
     const int dialog_w = 316;
     const int dialog_h = 210;
     const int dialog_x = (width - dialog_w) / 2;
@@ -1523,8 +1513,8 @@ void SettingsRenderer::RenderServerListDialog(uint8_t* fb, int width, int height
     const Color text = theme.ColorFor(ThemeToken::TextPrimary);
     const Color secondary = theme.ColorFor(ThemeToken::TextSecondary);
     const Color border = theme.ColorFor(ThemeToken::Border);
-    const Color danger = TokenInkOnPaper(ThemeToken::Danger);
-    const Color accent = TokenInkOnPaper(ThemeToken::Accent);
+    const Color danger = theme.ColorFor(ThemeToken::Danger);
+    const Color accent = theme.ColorFor(ThemeToken::Accent);
     const int dialog_w = 316;
     const int dialog_h = 220;
     const int dialog_x = (width - dialog_w) / 2;
@@ -1715,8 +1705,8 @@ void SettingsRenderer::RenderOtaDialog(uint8_t* fb, int width, int height) {
     const Color secondary = theme.ColorFor(ThemeToken::TextSecondary);
     const Color border = theme.ColorFor(ThemeToken::Border);
     const PaintStyle track_style = theme.Style(ThemeToken::BackgroundPrimary);
-    const Color danger = TokenInkOnPaper(ThemeToken::Danger);
-    const Color progress_fill = TokenInkOnPaper(ThemeToken::ProgressFill);
+    const Color danger = theme.ColorFor(ThemeToken::Danger);
+    const Color progress_fill = theme.ColorFor(ThemeToken::ProgressFill);
     const int dialog_w = 316;
     const int dialog_h = 220;
     const int dialog_x = (width - dialog_w) / 2;

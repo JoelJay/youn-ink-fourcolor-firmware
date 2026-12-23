@@ -106,7 +106,7 @@ void Toggle::Draw(uint8_t* fb, int width, int height) {
         track_border = track_style.border;
         track_dither = state_ ? DitherToken::None : disabled_style.dither;
         thumb_fill = state_ ? track_style.fg : track_style.border;
-        thumb_inner = state_ ? theme.ColorFor(ThemeToken::BackgroundPrimary) : track_style.bg;
+        thumb_inner = state_ ? theme.Style(ThemeToken::BackgroundPrimary).bg : track_style.bg;
         label_color = theme.ColorFor(ThemeToken::TextPrimary);
     }
 
