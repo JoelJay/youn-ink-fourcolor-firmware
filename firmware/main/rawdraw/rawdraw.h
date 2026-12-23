@@ -174,6 +174,11 @@ void DrawStripeRect(uint8_t* fb, int width, const Rect& r);
 void DrawRectBorder(uint8_t* fb, int width, const Rect& r, int thickness, Color color);
 
 /**
+ * @brief Test whether pixel (px, py) lies inside the rounded rectangle (r, radius)
+ */
+bool point_in_rounded_rect(int px, int py, const Rect& r, int radius);
+
+/**
  * @brief Draw rounded rectangle (filled) - full version with height
  *
  * Uses midpoint circle algorithm for corner arcs.

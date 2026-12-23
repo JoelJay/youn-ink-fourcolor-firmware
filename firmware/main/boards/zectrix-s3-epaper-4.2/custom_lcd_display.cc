@@ -595,6 +595,16 @@ void CustomLcdDisplay::refresh_task_loop() {
                          tiny_diff_streak, (unsigned)tiny_diff_accum_bits);
                 stat_skip_tiny++;
                 maybe_log_stats(last_sample_tick);
+                bool fire_idle_cb = false;
+                xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+                urgent_refresh = false;
+                refresh_in_progress = false;
+                UpdateDisplayBusyLocked();
+                fire_idle_cb = CheckRefreshIdleLocked();
+                xSemaphoreGive(dirty_mutex);
+                if (fire_idle_cb && on_refresh_idle_) {
+                    on_refresh_idle_();
+                }
                 vTaskDelay(1);
                 continue;
             }
@@ -1338,15 +1348,11 @@ void CustomLcdDisplay::EPD_DisplayPart() {
 
 
 void CustomLcdDisplay::EPD_DrawColorPixel(uint16_t x, uint16_t y, uint8_t color) {
-    if (x >= (uint16_t)Width || y >= (uint16_t)Height) return;
+    if (!buffer || x >= (uint16_t)Width || y >= (uint16_t)Height) return;
 
-    uint16_t bytes_per_row = (Width + 7) >> 3;
-    uint32_t index = (uint32_t)y * bytes_per_row + (uint32_t)(x >> 3);
-    uint8_t  bit   = (uint8_t)(7 - (x & 0x07));
-    uint8_t  mask  = (uint8_t)(1U << bit);
-
-    if (color == DRIVER_COLOR_WHITE) buffer[index] |= mask;
-    else                             buffer[index] &= (uint8_t)~mask;
+    rawdraw::SetFramebufferHeightHint(Height);
+    rawdraw::set_pixel(buffer, Width, x, y,
+                       color == DRIVER_COLOR_WHITE ? rawdraw::WHITE : rawdraw::BLACK);
 }
 
 // =======================================================

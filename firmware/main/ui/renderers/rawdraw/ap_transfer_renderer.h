@@ -48,6 +48,7 @@ public:
 
     void SetState(TransferState state, const std::string& message = "");
     TransferState GetState() const { return state_; }
+    const std::string& GetTitle() const { return title_text_; }
     void UseDefaultTransferInstructions();
     void SetInstructionContent(const std::string& title,
                                const std::string& ssid,

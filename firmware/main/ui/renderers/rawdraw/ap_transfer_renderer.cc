@@ -60,28 +60,9 @@ void ApTransferRenderer::Render(uint8_t* fb, int width, int height) {
     if (!fb) return;
     const auto& theme = ThemeManager::Get();
     const PaintStyle bg_style = theme.Style(ThemeToken::BackgroundPrimary);
-    const PaintStyle title_style = theme.Style(ThemeToken::BackgroundSecondary);
-    const Color text = theme.ColorFor(ThemeToken::TextPrimary);
-    const Color border = theme.ColorFor(ThemeToken::Border);
 
-    // Clear to white
+    // Clear to white; status bar and global frame are owned by RawDrawUiManager.
     DrawStyledRect(fb, width, {0, 0, width, height}, bg_style);
-
-    // Draw outer frame (Macintosh style)
-    DrawRoundRectBorder(fb, width, height, {1, 1, width - 2, height - 2},
-                         Style::kBorderRadiusMD, 1, border);
-
-    // Title bar area
-    const int titlebar_h = 28;
-    DrawStyledRect(fb, width, {1, 1, width - 2, titlebar_h}, title_style);
-    DrawHLine(fb, width, titlebar_h, 1, width - 2, border);
-
-    // Title
-    const char* title = title_text_.empty() ? "WiFi 传图" : title_text_.c_str();
-    const int title_w = MeasureTextWidth(title, title_font_);
-    DrawText(fb, width, (width - title_w) / 2,
-             InkCenteredTextTopYInBox(title_font_, title, 1, titlebar_h, 0),
-             title, title_font_, text);
 
     // Content based on state
     switch (state_) {
@@ -111,7 +92,7 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
     
     // WiFi signal bars inside
     const int bar_x = left_margin + 10;
-    const int bar_y = y + 30;
+    const int bar_y = y + 48;
     const int bar_w = 8;
     const int bar_gap = 4;
     const int heights[] = {8, 16, 24, 32};
