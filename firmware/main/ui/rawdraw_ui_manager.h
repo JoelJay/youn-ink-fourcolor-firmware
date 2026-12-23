@@ -200,6 +200,10 @@ public:
     void ShowWifiConfigPage(const std::string& ssid,
                             const std::string& password,
                             const std::string& url);
+    void ShowWifiConnectingPage(const std::string& ssid);
+    void ShowWifiConnectedPage(const std::string& ssid,
+                               const std::string& ip_address);
+    bool IsWifiHandoffVisible() const;
     bool StartLanHttpServer(const std::string& ip_address);
     void StopLanHttpServer();
 
@@ -464,10 +468,12 @@ private:
     esp_timer_handle_t clock_refresh_timer_ = nullptr;
     esp_timer_handle_t transient_refresh_timer_ = nullptr;
     esp_timer_handle_t gallery_slideshow_timer_ = nullptr;
+    esp_timer_handle_t wifi_handoff_timer_ = nullptr;
     std::atomic<bool> clock_refresh_pending_{false};
     std::atomic<bool> transient_refresh_pending_{false};
     std::atomic<bool> active_page_refresh_pending_{false};
     std::atomic<bool> gallery_slideshow_pending_{false};
+    std::atomic<bool> wifi_handoff_to_gallery_pending_{false};
     std::atomic<bool> input_refresh_locked_{false};
     int last_clock_minute_key_ = -1;
     int gallery_slideshow_interval_minutes_ = 0;
@@ -492,6 +498,9 @@ private:
     static void OnClockRefreshTimer(void* arg);
     static void OnTransientRefreshTimer(void* arg);
     static void OnGallerySlideshowTimer(void* arg);
+    static void OnWifiHandoffTimer(void* arg);
+    void ArmWifiHandoffTimer(int delay_ms = 5000);
+    void CancelWifiHandoffTimer();
     void ArmGallerySlideshowTimer();
     bool AdvanceGallerySlideshow();
     void DrawGlobalPageFrame(uint8_t* fb, int width, int height);

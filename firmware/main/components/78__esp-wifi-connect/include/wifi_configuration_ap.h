@@ -1,6 +1,8 @@
 #ifndef _WIFI_CONFIGURATION_AP_H_
 #define _WIFI_CONFIGURATION_AP_H_
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -43,6 +45,8 @@ public:
     void StartSmartConfig();
 #endif
     bool ConnectToWifi(const std::string &ssid, const std::string &password);
+    const char* GetLastConnectErrorCode() const { return last_error_code_; }
+    const char* GetLastConnectErrorMessage() const { return last_error_message_; }
     void Save(const std::string &ssid, const std::string &password);
     std::vector<wifi_ap_record_t> GetAccessPoints();
     std::string GetSsid();
@@ -66,7 +70,13 @@ private:
     esp_event_handler_instance_t instance_any_id_;
     esp_event_handler_instance_t instance_got_ip_;
     esp_timer_handle_t scan_timer_ = nullptr;
-    bool is_connecting_ = false;
+    esp_timer_handle_t auto_exit_timer_ = nullptr;
+    std::atomic<bool> is_connecting_{false};
+    std::atomic<bool> sta_associated_{false};
+    std::atomic<uint8_t> last_disconnect_reason_{0};
+    std::atomic<bool> exit_triggered_{false};
+    const char* last_error_code_ = "connect_failed";
+    const char* last_error_message_ = "Failed to connect to the Wi-Fi network.";
     esp_netif_t* ap_netif_ = nullptr;
     std::vector<wifi_ap_record_t> ap_records_;
 
@@ -81,6 +91,9 @@ private:
 
     void StartAccessPoint();
     void StartWebServer();
+    void ScheduleAutoExit(uint64_t delay_ms);
+    void CancelAutoExit();
+    void TriggerExitAsync(uint32_t delay_ms);
 
     // Event handlers
     static void WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);

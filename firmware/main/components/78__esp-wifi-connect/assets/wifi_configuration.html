@@ -4,7 +4,7 @@
     <title>Network Configuration</title>
     <meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="referrer no-referrer">
-    <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <style type="text/css">
         /* ========== Base Styles ========== */
         body {
@@ -41,8 +41,27 @@
             background-color: #ccc;
             cursor: not-allowed;
         }
-        #remember_bssid, #sleep_mode {
+        #remember_bssid {
             width: auto;
+        }
+        .password-wrapper {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .password-wrapper input {
+            flex: 1;
+        }
+        .toggle-password {
+            padding: 5px 10px;
+            border: 1px solid #ccc;
+            border-radius: 3px;
+            background-color: #f0f0f0;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .toggle-password:hover {
+            background-color: #e2e2e2;
         }
 
         /* ========== AP List Styles ========== */
@@ -183,7 +202,7 @@
     
     <!-- Language switcher -->
     <div class="language-switch">
-        <select id="language" onchange="changeLanguage()">
+        <select id="language" onchange="changeLanguage(true)">
             <option value="ar-SA">العربية</option>
             <option value="bg-BG">Български</option>
             <option value="ca-ES">Català</option>
@@ -248,11 +267,14 @@
             <form action="/submit" method="post" onsubmit="submitForm(event)">
                 <p>
                     <label for="ssid">SSID:</label>
-                    <input type="text" id="ssid" name="ssid" required readonly>
+                    <input type="text" id="ssid" name="ssid" required autocomplete="off">
                 </p>
                 <p>
                     <label for="password" data-lang="password">Password:</label>
-                    <input type="password" id="password" name="password">
+                    <div class="password-wrapper">
+                        <input type="password" id="password" name="password" autocomplete="current-password">
+                        <button type="button" id="toggle_password" class="toggle-password" onclick="togglePasswordVisibility()" aria-pressed="false">Show</button>
+                    </div>
                 </p>
                 <p style="text-align: center;">
                     <input type="submit" value="Connect" id="button" data-lang-value="connect">
@@ -302,14 +324,6 @@
                         <span data-lang="remember_bssid">Remember BSSID when connecting to Wi-Fi</span>
                     </label>
                     <input type="checkbox" id="remember_bssid" name="remember_bssid">
-                </p>
-
-                <!-- Sleep Mode -->
-                <p style="display: flex; align-items: center; gap: 10px;">
-                    <label for="sleep_mode" style="margin: 0;">
-                        <span data-lang="sleep_mode">Enable Sleep Mode</span>
-                    </label>
-                    <input type="checkbox" id="sleep_mode" name="sleep_mode">
                 </p>
 
                 <p style="text-align: center;">
@@ -1094,35 +1108,119 @@
         };
 
         // ========== Helper Functions ==========
-        
-        /**
-         * Get supported language code from browser language
-         */
-        function getSupportedLanguage(lang) {
-            // First try exact match
+        const extraTranslations = {
+            'en-US': {
+                show_password: 'Show',
+                hide_password: 'Hide',
+                config_saved: 'Configuration saved',
+                error_auth_failed: 'Incorrect Wi-Fi password. Please verify the password and try again.',
+                error_ap_not_found: 'Wi-Fi network not found. Please check the SSID and 2.4GHz availability.',
+                error_dhcp_timeout: 'Connected to Wi-Fi, but obtaining an IP address timed out. Please check your router DHCP settings.',
+                error_connect_failed: 'Failed to connect to Wi-Fi. Please check signal strength and try again.',
+                error_invalid_ssid: 'Invalid Wi-Fi name (SSID). Must be 1-32 bytes.',
+                error_invalid_password: 'Invalid password format.',
+                error_invalid_credentials: 'SSID must be 1-32 bytes; password must be empty, 8-63 characters, or 64 hex digits.',
+                error_invalid_json: 'Invalid request format. Please reload and try again.',
+                error_payload_too_large: 'Request is too large. Please shorten your input.',
+                error_request_timeout: 'Request timed out. Please try again.',
+                error_save_failed: 'Failed to save configuration. Please try again.',
+                error_tx_power_failed: 'Failed to apply Wi-Fi transmit power.',
+                error_network_error: 'Could not reach the device. Make sure you are still connected to its setup Wi-Fi.'
+            },
+            'zh-CN': {
+                show_password: '显示',
+                hide_password: '隐藏',
+                config_saved: '配置已保存',
+                error_auth_failed: 'Wi-Fi 密码错误，请显示密码核对后重试。',
+                error_ap_not_found: '未找到该 Wi-Fi 网络，请检查名称是否正确并确认路由器已开启 2.4GHz。',
+                error_dhcp_timeout: '已连接路由器，但获取 IP 地址超时，请检查路由器 DHCP 设置后重试。',
+                error_connect_failed: '连接 Wi-Fi 失败，请检查信号强度后重试。',
+                error_invalid_ssid: 'Wi-Fi 名称（SSID）无效，长度需为 1-32 字节。',
+                error_invalid_password: '密码格式无效。',
+                error_invalid_credentials: 'SSID 需为 1-32 字节；密码可为空、8-63 个字符或 64 位十六进制。',
+                error_invalid_json: '请求格式无效，请刷新页面后重试。',
+                error_payload_too_large: '提交内容过大，请缩短输入后重试。',
+                error_request_timeout: '请求超时，请重试。',
+                error_save_failed: '保存配置失败，请重试。',
+                error_tx_power_failed: '设置 Wi-Fi 发射功率失败。',
+                error_network_error: '无法连接到设备，请确认仍连接在设备配网热点上。'
+            },
+            'zh-TW': {
+                show_password: '顯示',
+                hide_password: '隱藏',
+                config_saved: '設定已儲存',
+                error_auth_failed: 'Wi-Fi 密碼錯誤，請顯示密碼核對後重試。',
+                error_ap_not_found: '找不到該 Wi-Fi 網路，請檢查名稱是否正確並確認路由器已開啟 2.4GHz。',
+                error_dhcp_timeout: '已連線路由器，但取得 IP 位址逾時，請檢查路由器 DHCP 設定後重試。',
+                error_connect_failed: '連接 Wi-Fi 失敗，請檢查訊號強度後重試。',
+                error_invalid_ssid: 'Wi-Fi 名稱（SSID）無效，長度需為 1-32 位元組。',
+                error_invalid_password: '密碼格式無效。',
+                error_invalid_credentials: 'SSID 需為 1-32 位元組；密碼可為空、8-63 個字元或 64 位十六進位。',
+                error_invalid_json: '請求格式無效，請重新整理頁面後重試。',
+                error_payload_too_large: '提交內容過大，請縮短輸入後重試。',
+                error_request_timeout: '請求逾時，請重試。',
+                error_save_failed: '儲存設定失敗，請重試。',
+                error_tx_power_failed: '設定 Wi-Fi 發射功率失敗。',
+                error_network_error: '無法連線至裝置，請確認仍連接在裝置配網熱點上。'
+            }
+        };
+
+        let hasExplicitLanguage = false;
+
+        function getExtraText(key) {
+            const lang = document.getElementById('language').value;
+            const table = extraTranslations[lang] || extraTranslations['en-US'];
+            return table[key] || extraTranslations['en-US'][key] || '';
+        }
+
+        function updatePasswordToggleLabel() {
+            const passwordInput = document.getElementById('password');
+            const toggleButton = document.getElementById('toggle_password');
+            if (!passwordInput || !toggleButton) return;
+            const visible = passwordInput.type === 'text';
+            toggleButton.textContent = getExtraText(visible ? 'hide_password' : 'show_password');
+            toggleButton.setAttribute('aria-pressed', visible ? 'true' : 'false');
+        }
+
+        function togglePasswordVisibility() {
+            const passwordInput = document.getElementById('password');
+            if (!passwordInput) return;
+            passwordInput.type = passwordInput.type === 'password' ? 'text' : 'password';
+            updatePasswordToggleLabel();
+        }
+
+        function matchSupportedLanguage(lang) {
+            if (!lang || typeof lang !== 'string') {
+                return null;
+            }
             if (languageMap[lang]) {
                 return languageMap[lang];
             }
-            // Then try to match only the main language code
             const mainLang = lang.split('-')[0];
             if (languageMap[mainLang]) {
                 return languageMap[mainLang];
             }
-            // If no match, return English
-            return 'en-US';
+            return null;
+        }
+
+        /**
+         * Get supported language code from browser language
+         */
+        function getSupportedLanguage(lang) {
+            return matchSupportedLanguage(lang) || 'en-US';
         }
 
         /**
          * Change the page language
          */
-        function changeLanguage() {
+        function changeLanguage(savePreference = false) {
             const lang = document.getElementById('language').value;
             
             // Check if language is valid
             if (!translations[lang]) {
                 console.warn(`Unsupported language: ${lang}, defaulting to English`);
                 document.getElementById('language').value = 'en-US';
-                return changeLanguage();
+                return changeLanguage(savePreference);
             }
             
             // Set page title
@@ -1131,14 +1229,20 @@
             // Update text content
             document.querySelectorAll('[data-lang]').forEach(element => {
                 const key = element.getAttribute('data-lang');
-                element.textContent = translations[lang][key];
+                if (translations[lang][key] !== undefined) {
+                    element.textContent = translations[lang][key];
+                }
             });
             
             // Update input values
             document.querySelectorAll('[data-lang-value]').forEach(element => {
                 const key = element.getAttribute('data-lang-value');
-                element.value = translations[lang][key];
+                if (translations[lang][key] !== undefined) {
+                    element.value = translations[lang][key];
+                }
             });
+
+            updatePasswordToggleLabel();
             
             // Update AP list text based on 5G support
             const apList = document.getElementById('ap_list');
@@ -1147,8 +1251,11 @@
                 apList.firstChild.textContent = selectText;
             }
             
-            // Save language preference
-            localStorage.setItem('preferred_language', lang);
+            // Save language preference when explicitly selected
+            if (savePreference) {
+                hasExplicitLanguage = true;
+                localStorage.setItem('preferred_language', lang);
+            }
         }
 
         // ========== Wi-Fi List Management ==========
@@ -1278,6 +1385,39 @@
         }
 
         // ========== Form Submission ==========
+
+        async function parseJsonResponse(response) {
+            const text = await response.text();
+            let data = null;
+            if (text) {
+                try {
+                    data = JSON.parse(text);
+                } catch (e) {
+                    data = null;
+                }
+            }
+            return { ok: response.ok, status: response.status, data, text };
+        }
+
+        function getLocalizedErrorMessage(parsed, fallbackCode) {
+            const code = parsed && parsed.data && typeof parsed.data.error_code === 'string'
+                ? parsed.data.error_code
+                : null;
+            if (code) {
+                const localized = getExtraText('error_' + code);
+                if (localized) {
+                    return localized;
+                }
+            }
+            if (parsed && parsed.data && typeof parsed.data.error === 'string' && parsed.data.error) {
+                return parsed.data.error;
+            }
+            const fallback = getExtraText('error_' + fallbackCode);
+            if (parsed && !parsed.ok && parsed.status) {
+                return fallback ? `${fallback} (HTTP ${parsed.status})` : `HTTP ${parsed.status}`;
+            }
+            return fallback || 'Request failed';
+        }
         
         /**
          * Submit Wi-Fi connection form
@@ -1305,9 +1445,9 @@
                     body: JSON.stringify(payload)
                 });
 
-                const data = await response.json();
-                if (!data.success) {
-                    throw new Error(data.error || 'Connection failed');
+                const parsed = await parseJsonResponse(response);
+                if (!parsed.ok || !parsed.data || !parsed.data.success) {
+                    throw new Error(getLocalizedErrorMessage(parsed, 'connect_failed'));
                 }
 
                 // Connection successful, redirect to done page
@@ -1316,7 +1456,9 @@
             } catch (err) {
                 // Hide loading animation on error
                 loadingOverlay.classList.remove('show');
-                error.textContent = err.message;
+                error.textContent = (err && err.name === 'TypeError')
+                    ? getExtraText('error_network_error')
+                    : (err && err.message ? err.message : getExtraText('error_connect_failed'));
                 button.disabled = false;
             }
         }
@@ -1334,8 +1476,7 @@
             const config = {
                 ota_url: document.getElementById('ota_url').value,
                 max_tx_power: parseInt(document.getElementById('max_tx_power').value),
-                remember_bssid: document.getElementById('remember_bssid').checked,
-                sleep_mode: document.getElementById('sleep_mode').checked
+                remember_bssid: document.getElementById('remember_bssid').checked
             };
 
             try {
@@ -1347,15 +1488,17 @@
                     body: JSON.stringify(config)
                 });
 
-                const data = await response.json();
-                if (!data.success) {
-                    throw new Error(data.error || 'Save failed');
+                const parsed = await parseJsonResponse(response);
+                if (!parsed.ok || !parsed.data || !parsed.data.success) {
+                    throw new Error(getLocalizedErrorMessage(parsed, 'save_failed'));
                 }
 
                 advancedButton.disabled = false;
-                showToast('Configuration saved');
+                showToast(getExtraText('config_saved') || 'Configuration saved');
             } catch (err) {
-                advancedError.textContent = err.message;
+                advancedError.textContent = (err && err.name === 'TypeError')
+                    ? getExtraText('error_network_error')
+                    : (err && err.message ? err.message : getExtraText('error_save_failed'));
                 advancedButton.disabled = false;
             }
         }
@@ -1401,6 +1544,7 @@
         async function loadAdvancedConfig() {
             try {
                 const response = await fetch('/advanced/config');
+                if (!response.ok) return;
                 const data = await response.json();
                 
                 if (data.ota_url) {
@@ -1412,8 +1556,12 @@
                 if (data.remember_bssid !== undefined) {
                     document.getElementById('remember_bssid').checked = data.remember_bssid;
                 }
-                if (data.sleep_mode !== undefined) {
-                    document.getElementById('sleep_mode').checked = data.sleep_mode;
+                if (!hasExplicitLanguage && data.language) {
+                    const fallbackLang = matchSupportedLanguage(data.language);
+                    if (fallbackLang) {
+                        document.getElementById('language').value = fallbackLang;
+                        changeLanguage(false);
+                    }
                 }
             } catch (error) {
                 console.error('Error loading advanced config:', error);
@@ -1433,20 +1581,17 @@
          * Initialize page on DOM load
          */
         document.addEventListener('DOMContentLoaded', () => {
-            // Get language setting from URL parameters
+            // Priority: explicit URL parameter > localStorage > navigator.language > config.language fallback > en-US
             const urlParams = new URLSearchParams(window.location.search);
-            const langParam = urlParams.get('lang');
+            const langParam = matchSupportedLanguage(urlParams.get('lang'));
+            const storedLang = matchSupportedLanguage(localStorage.getItem('preferred_language'));
+            const browserLang = matchSupportedLanguage(navigator.language || navigator.userLanguage);
+
+            hasExplicitLanguage = Boolean(langParam || storedLang || browserLang);
+            const initialLang = langParam || storedLang || browserLang || 'en-US';
             
-            // Get browser language
-            const browserLang = navigator.language || navigator.userLanguage;
-            
-            // Priority: URL parameter > local storage > browser language setting
-            const savedLang = langParam || 
-                             localStorage.getItem('preferred_language') || 
-                             getSupportedLanguage(browserLang);
-            
-            document.getElementById('language').value = savedLang;
-            changeLanguage();
+            document.getElementById('language').value = initialLang;
+            changeLanguage(false);
             loadSavedList();
             loadAPList();
             loadAdvancedConfig();
@@ -1460,14 +1605,6 @@
                 loadSavedList();
             }
         });
-
-        /**
-         * Enable SSID input (fix iOS bug)
-         */
-        ssid.addEventListener('touchstart', () => {
-            ssid.removeAttribute('readonly');
-            ssid.focus();
-        }, {once: true});
     </script>
 </body>
 </html>

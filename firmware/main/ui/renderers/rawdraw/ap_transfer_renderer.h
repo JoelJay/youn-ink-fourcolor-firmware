@@ -44,6 +44,8 @@ public:
         kProcessing,            // Floyd-Steinberg dithering
         kComplete,              // Upload complete, image saved
         kError,                 // Error occurred
+        kWifiConnecting,        // Exited WiFi config AP, connecting to station WiFi
+        kWifiConnected,         // Station WiFi connected, showing LAN upload URL
     };
 
     void SetState(TransferState state, const std::string& message = "");
